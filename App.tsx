@@ -33,6 +33,7 @@ import type { EnrollmentState } from './src/contracts';
 import { localStore } from './src/db/localStore';
 import { useCustomerDisplay } from './src/display/useCustomerDisplay';
 import { deviceKey } from './src/device/deviceKey';
+import { initPrinter } from './src/printer/printerSettings';
 import type { SaleStackParamList } from './src/sale/navigation';
 import { AttendanceKioskScreen } from './src/screens/AttendanceKioskScreen';
 import { CashDrawerScreen } from './src/screens/CashDrawerScreen';
@@ -167,6 +168,11 @@ function Shell() {
   useEffect(() => {
     boot();
   }, [boot]);
+
+  // The receipt printer chosen in Settings → Receipt printer (device setting; no-op without one / in Expo Go).
+  useEffect(() => {
+    void initPrinter();
+  }, []);
 
   // The customer-facing second monitor follows the cart (no-op without one / in Expo Go).
   useCustomerDisplay();

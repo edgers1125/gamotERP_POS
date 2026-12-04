@@ -6,7 +6,7 @@ Core rules: ../../CLAUDE.md (read first). Paths are relative to the repo root (g
 
 - `app.json` — `usesCleartextTraffic` (via expo-build-properties); `eas.json` — release builds
 - `src/api/client.ts` — network layer (certificate pinning goes here)
-- `src/printer/printer.ts` — printer seam (`isAvailable() → false`)
+- `src/printer/` + `modules/pos-printer/` — receipt printer (docs/claude/printer.md)
 - `src/license/licenseKeys.ts` — `PRODUCTION_LICENSE_KEYS`
 - `plugins/withReleaseSigning.js` — release signing (config plugin; android/ is prebuild output, never edit it by hand)
 
@@ -33,5 +33,7 @@ Core rules: ../../CLAUDE.md (read first). Paths are relative to the repo root (g
   certificate digest (Play App Signing), `POS_TOKEN_SECRET` set, Play Integrity configured (cloud project number).
 - Release build signed via Play App Signing, distributed through managed Google Play; tablets in Android Enterprise
   dedicated-device (kiosk) mode with automatic network time enforced.
-- A real ESC/POS printer driver behind `src/printer/printer.ts` (currently `isAvailable() → false`, on-screen receipt).
+- Receipt printer: the ESC/POS driver is built (Bluetooth / USB / LAN, 58 / 80 mm — docs/claude/printer.md) but only
+  compiled and tried on a real tablet + printer at release: run the manual checklist in docs/claude/printer.md "Device-only
+  checks" on the shop's printer models (pairing, USB permission after a restart, LAN reconnect, wrapping on 58 mm, cut).
 - Check BIR POS accreditation (PTU per machine, e-journal) for offline selling with your accountant.

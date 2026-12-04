@@ -1,0 +1,11 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+  <!-- Bluetooth classic (SPP) receipt printers. Android 11 and older: the legacy pair; Android 12+: BLUETOOTH_CONNECT
+       (runtime "Nearby devices" permission, asked from JS — src/printer/printerSettings.ts). Merged into the app's
+       manifest at build time; app.json android.permissions lists BLUETOOTH_CONNECT too. -->
+  <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
+  <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" android:maxSdkVersion="30" />
+  <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+  <!-- Optional hardware: the app still installs on tablets without Bluetooth / USB host. -->
+  <uses-feature android:name="android.hardware.bluetooth" android:required="false" />
+  <uses-feature android:name="android.hardware.usb.host" android:required="false" />
+</manifest>

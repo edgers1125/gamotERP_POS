@@ -1,8 +1,8 @@
 // Device facts (server, device id, attestation level, terminal, app version), manual Sync now / Refresh catalog, the
-// cashier's offline PIN, and — only once the server has REVOKED this device — "Re-enroll", which clears the
+// cashier's offline PIN, the receipt printer (ReceiptPrinterSettings), and — only once the server has REVOKED this device — "Re-enroll", which clears the
 // enrollment and returns to the enrollment screen (the shell does the clearing: see App.tsx).
 import type { NativeStackScreenProps } from '@react-navigation/native-stack';
-import { useCallback, useEffect, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { Alert, Text, View } from 'react-native';
 
 import type { PosBootstrap, PosCounters } from '@pos-api/contract';
@@ -10,6 +10,8 @@ import type { PosBootstrap, PosCounters } from '@pos-api/contract';
 import type { RootStackParamList } from '../../App';
 import { isAttendanceOnlyTerminal, unsentPunchCount } from '../attendance/attendanceKiosk';
 import { cashierSession, useCashier } from '../auth/cashierSession';
+import { ReceiptPrinterSettings } from '../components/settings/ReceiptPrinterSettings';
+import { Group, Line } from '../components/settings/SettingsGroup';
 import { errorMessage, formatDateTime } from '../components/shell/format';
 import { appBuildNumber, appVersionName } from '../config/runtime';
 import { serverConfig } from '../config/serverConfig';
@@ -19,7 +21,7 @@ import { syncEngine, useSyncStatus } from '../sync/syncEngine';
 import { ratePercentText, statutoryConfigOf, statutoryTypeLabel, STATUTORY_TYPES } from '../sale/statutory';
 import { Banner, Button, Screen } from '../ui/components';
 import { makeStyles, useThemeColors } from '../ui/brandTheme';
-import { radius, shadow, spacing } from '../ui/theme';
+import { spacing } from '../ui/theme';
 
 type Props = NativeStackScreenProps<RootStackParamList, 'Settings'> & {
   /** Provided by the shell: clears the enrollment and shows the enrollment screen. */
@@ -233,6 +235,8 @@ export function SettingsScreen({ onReEnroll }: Props) {
             {!onlineSession ? <Text style={styles.footnote}>Sign in with your password to change your PIN.</Text> : null}
           </Group>
           )}
+          {/* The receipt printer (a device setting — docs/claude/printer.md); no receipts on an attendance-only tablet. */}
+          {attendanceOnly ? null : <ReceiptPrinterSettings terminalName={terminal ? `${terminal.name} (${terminal.code})` : null} />}
           {status.revoked ? (
             <Button title="Re-enroll this device" variant="danger" onPress={() => void confirmReEnroll()} loading={busy === 'reenroll'} />
           ) : null}
@@ -242,54 +246,10 @@ export function SettingsScreen({ onReEnroll }: Props) {
   );
 }
 
-/** A settings-style group: white card, overline section title, rows separated by 1px dividers. */
-function Group({ title, children }: { title: string; children?: ReactNode }) {
-  const styles = useStyles();
-  return (
-    <View style={styles.group}>
-      <Text style={styles.groupTitle}>{title}</Text>
-      {children}
-    </View>
-  );
-}
-
-function Line({ label, value, color }: { label: string; value: string; color?: string }) {
-  const styles = useStyles();
-  return (
-    <View style={styles.line}>
-      <Text style={styles.lineLabel}>{label}</Text>
-      <Text style={[styles.lineValue, color ? { color } : null]} selectable>
-        {value}
-      </Text>
-    </View>
-  );
-}
-
 const useStyles = makeStyles((c, t) => ({
   gap: { marginBottom: spacing.md },
   columns: { flexDirection: 'row', gap: spacing.lg, flexWrap: 'wrap' },
   column: { flex: 1, minWidth: 320 },
-  group: {
-    backgroundColor: c.surface,
-    borderRadius: radius.md,
-    borderWidth: 1,
-    borderColor: c.border,
-    overflow: 'hidden',
-    marginBottom: spacing.lg,
-    ...shadow.card,
-  },
-  groupTitle: { ...t.overline, paddingTop: spacing.lg, paddingBottom: spacing.sm, paddingHorizontal: spacing.lg },
-  line: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.lg,
-    paddingVertical: spacing.md,
-    paddingHorizontal: spacing.lg,
-    borderTopWidth: 1,
-    borderTopColor: c.border,
-  },
-  lineLabel: { ...t.label, width: 150 },
-  lineValue: { ...t.body, flex: 1, textAlign: 'right' },
   note: { ...t.caption, paddingHorizontal: spacing.lg, paddingBottom: spacing.md },
   footnote: { ...t.caption, paddingHorizontal: spacing.lg, paddingBottom: spacing.lg, marginTop: -spacing.sm },
   buttons: {

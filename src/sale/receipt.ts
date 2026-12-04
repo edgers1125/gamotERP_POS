@@ -308,9 +308,11 @@ function lr(left: string, right: string, w: number, padRight = 0): string[] {
 const rpad = (s: string, n: number) => (s.length >= n ? s : ' '.repeat(n - s.length) + s);
 const dash = (v: string | null) => (v && v.trim() ? v : '—');
 
-export function receiptTextLines(r: ReceiptData): string[] {
-  const narrow = r.settings.paper_width === 'MM_58';
-  const w = narrow ? 32 : 48;
+// `widthChars`: the chosen printer's width (src/printer/printerSettings.ts currentPrinterWidth — 58 mm → 32, 80 mm → 48,
+// or its override ≥ 32); omitted → from the receipt settings' paper width (the on-screen default).
+export function receiptTextLines(r: ReceiptData, widthChars?: number): string[] {
+  const w = widthChars ?? (r.settings.paper_width === 'MM_58' ? 32 : 48);
+  const narrow = w < 40;
   const out: string[] = [];
   const push = (...xs: string[]) => out.push(...xs);
   const rule = () => push('-'.repeat(w));

@@ -1,0 +1,20 @@
+// Local Expo module: the ESC/POS receipt printer transports (Bluetooth classic SPP, USB host bulk-out, LAN raw TCP).
+// Bytes only — the receipt layout and ESC/POS encoding are in JS (src/printer/). See docs/claude/printer.md.
+plugins {
+  id 'com.android.library'
+  id 'expo-module-gradle-plugin'
+}
+
+group = 'com.medsource.gamoterp.posprinter'
+version = '0.1.0'
+
+android {
+  namespace "com.medsource.gamoterp.posprinter"
+  defaultConfig {
+    versionCode 1
+    versionName "0.1.0"
+  }
+  lintOptions {
+    abortOnError false
+  }
+}

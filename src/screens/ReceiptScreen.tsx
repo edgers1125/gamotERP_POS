@@ -1,5 +1,5 @@
 // The recorded sale's official receipt — always shown on screen; printed too when a receipt printer is connected
-// (src/printer/printer.ts). Shows whether the sale has reached the server yet and anything the sync flagged.
+// (Settings → Receipt printer; src/printer/). Shows whether the sale has reached the server yet and anything the sync flagged.
 // Route params: { clientUuid, reprint? } — reprint (e.g. from Sales Today) marks every print REPRINT.
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { ScrollView, Text, View } from 'react-native';
@@ -11,6 +11,7 @@ import { radius, shadow, spacing } from '../ui/theme';
 import { localStore } from '../db/localStore';
 import { customerDisplay } from '../display/customerDisplay';
 import { printer } from '../printer/printer';
+import { currentPrinterWidth, initPrinter, usePrinterSettings } from '../printer/printerSettings';
 import { useSyncStatus } from '../sync/syncEngine';
 import { formatPeso } from '../sale/money';
 import { rxIssueTitle } from '../sale/prescription';
@@ -31,6 +32,9 @@ export function ReceiptScreen({ navigation, route }: ReceiptScreenProps) {
   const [sale, setSale] = useState<LocalSale | null | undefined>(undefined);
   const [logoUri, setLogoUri] = useState<string | null>(null);
   const [printerReady, setPrinterReady] = useState(false);
+  // A printer is chosen in Settings: the button stays usable even when it was off when this screen opened (a press
+  // retries the connection and shows the error if it still fails).
+  const printerChosen = usePrinterSettings((s) => s.settings.connection !== 'NONE');
   const [printing, setPrinting] = useState(false);
   const [prints, setPrints] = useState(0);
   const [printError, setPrintError] = useState<string | null>(null);
@@ -68,7 +72,10 @@ export function ReceiptScreen({ navigation, route }: ReceiptScreenProps) {
   }, [lookupId]);
 
   useEffect(() => {
-    printer.isAvailable().then(setPrinterReady).catch(() => setPrinterReady(false));
+    initPrinter()
+      .then(() => printer.isAvailable())
+      .then(setPrinterReady)
+      .catch(() => setPrinterReady(false));
   }, []);
 
   // The receipt logo from the device cache (downloaded by the sync engine when Settings → Receipts changes it).
@@ -111,7 +118,8 @@ export function ReceiptScreen({ navigation, route }: ReceiptScreenProps) {
     try {
       // Every print after the first is a REPRINT (the builder marks it from printCount).
       const printed = buildReceipt(sale, data.bootstrap, data.catalog, { logoUri, reprint: reprint || prints > 0 }).data;
-      await printer.printText(receiptTextLines(printed));
+      // Laid out for the chosen printer's width (58 mm → 32 / 80 mm → 48 characters, or its override).
+      await printer.printText(receiptTextLines(printed, currentPrinterWidth()));
       setPrints((n) => n + 1);
     } catch (e) {
       setPrintError(e instanceof Error ? e.message : 'Printing failed.');
@@ -200,10 +208,10 @@ export function ReceiptScreen({ navigation, route }: ReceiptScreenProps) {
 
           <View style={styles.spacer} />
           <Button
-            title={printerReady ? (prints > 0 || reprint ? 'Reprint receipt' : 'Print receipt') : 'No receipt printer connected'}
+            title={printerReady || printerChosen ? (prints > 0 || reprint ? 'Reprint receipt' : 'Print receipt') : 'No receipt printer connected'}
             variant="secondary"
             onPress={() => void doPrint()}
-            disabled={!printerReady || !!reconcileError}
+            disabled={(!printerReady && !printerChosen) || !!reconcileError}
             loading={printing}
             style={styles.button}
           />
