@@ -119,7 +119,7 @@ interface PosReadingBody {
   business_date: string;          // the Manila business day read
   generated_at: string;           // ISO-8601 corrected time the reading was printed
   clock?: PosClockReport | null;  // as on sales (omitted when the native build can't report auto time)
-  generated_by_user_id: number | null;   // the signed-in cashier; null = none signed in (never for a Z made by hand)
+  generated_by_user_id: number | null;   // the signed-in cashier; null = none signed in, and always null on an AUTO_MIDNIGHT Z
   header: {                       // what was PRINTED (snapshot from the cached bootstrap)
     min: string | null; serial_number: string | null; ptu_number: string | null; ptu_issued_at: string | null;
     tin: string | null; business_name: string | null; branch_name: string | null;
@@ -163,6 +163,13 @@ interface PosZReadingPayload extends PosReadingBody {
   new_grand_total: string;        // = previous + gross_sales (grand_total_basis GROSS); never below previous
   sales_for_the_day: string;      // = new − previous = gross_sales
   grand_total_basis: 'GROSS';
+  // v1.1 (2026-12-05, owner design change — additive; absent = MANUAL): how the Z was made.
+  //   AUTO_MIDNIGHT = the tablet closed the business day (00:00:00–23:59:59 Manila) by itself at midnight, or on the first
+  //   start / sync after it; generated_at = the actual time, business_date = the closed day; generated_by_user_id null.
+  //   MANUAL = a person pressed Print Z mid-day (confirm + manager/owner approval); selling stops for the rest of that day.
+  trigger?: 'AUTO_MIDNIGHT' | 'MANUAL';
+  // MANUAL: the manager / owner who approved it (null on AUTO_MIDNIGHT).
+  approved_by_user_id?: number | null;
 }
 type PosXReadingPayload = PosReadingBody;   // no counter, no grand totals (an X changes nothing)
 
