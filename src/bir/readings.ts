@@ -174,9 +174,13 @@ export interface ReadingInput {
   now: Date;
   /** The latest Z of the terminal: the device's own, or bootstrap `terminal.bir.last_z` when that one is newer. */
   previousZ: PreviousZ | null;
-  /** previousZ came from the SERVER (bootstrap last_z newer than any device Z): every document of a business day up to
-   * this date counts as already reported by that server Z. null = previousZ is the device's own (or none). */
+  /** Every document of a business day up to this date counts as already reported by a SERVER Z: max(the floor stored
+   * on the device by earlier Z's, bootstrap last_z's date when that Z is the previous one) — `resolvePreviousZ`.
+   * null = no server Z ever applied. */
   serverReportedThrough: string | null;
+  /** Local sales / refunds of OTHER device_ids (an earlier enrollment of this tablet) — never on a reading, so a FIRST
+   * Z (no Z anywhere) is refused while there are any (`zReadingProblem`). Missing = 0. */
+  otherDeviceDocuments?: number;
   /** Candidate sales: at least every sale not yet first-reported, and every reported sale whose void isn't reported. */
   sales: ReadingSale[];
   /** Candidate refunds (not yet reported). */
@@ -218,6 +222,8 @@ export interface ComputedReading {
   /** The next Z's counter (previous + 1). */
   zCounter: number;
   previousZ: PreviousZ | null;
+  /** `ReadingInput.otherDeviceDocuments` (0 when not given). */
+  otherDeviceDocuments: number;
   /** What the payload sends (SALE / VOIDED_SALE / REFUND / LATE_VOID). */
   entries: { client_uuid: string; role: PosReadingEntryRole; sale_date: string }[];
   /** What a Z stores on the device (the above + OPENING / OPENING_VOIDED of the first Z). */
@@ -494,6 +500,7 @@ export function computeReading(input: ReadingInput): ComputedReading {
     isFirst,
     zCounter: (previousZ?.z_counter ?? 0) + 1,
     previousZ,
+    otherDeviceDocuments: input.otherDeviceDocuments ?? 0,
     entries,
     localEntries,
     openingCount,
@@ -584,9 +591,17 @@ export type { PosXReadingPayload, PosZReadingPayload };
 // ---- rules around the Z ----------------------------------------------------------------------------------------------
 
 /** Why a Z for `day` can't be printed now, or null. `today` = the Manila business date of the corrected clock. */
-export function zReadingProblem(c: Pick<ComputedReading, 'businessDate' | 'previousZ' | 'openDaysBefore'>, today: string): string | null {
+export function zReadingProblem(
+  c: Pick<ComputedReading, 'businessDate' | 'previousZ' | 'openDaysBefore' | 'isFirst' | 'otherDeviceDocuments'>,
+  today: string,
+): string | null {
   const day = c.businessDate;
   if (day > today) return `Business day ${day} hasn't started yet.`;
+  // First Z with documents of an earlier enrollment on the tablet: they aren't in this device's opening grand total, so
+  // it would start below the server's. Only the server's last Z (bootstrap last_z → not a first Z) can continue it.
+  if (c.isFirst && c.otherDeviceDocuments > 0) {
+    return `This tablet holds ${c.otherDeviceDocuments} document(s) from an earlier enrollment, so its first Z-reading can't start the grand total by itself. Check in online so the server's last Z-reading for this terminal is loaded, then try again.`;
+  }
   const p = c.previousZ;
   if (p && day === p.business_date) return `Business day ${day} is already closed by Z-reading #${p.z_counter}.`;
   if (p && day < p.business_date) return `A later business day (${p.business_date}, Z-reading #${p.z_counter}) is already closed — ${day} can't get a Z-reading now; its sales are reported as late entries on the next one.`;
@@ -623,11 +638,27 @@ export function openReadingDays(input: Pick<ReadingInput, 'previousZ' | 'serverR
   return [...days].sort();
 }
 
-/** Which Z is "previous": the device's own latest, or the server's (bootstrap last_z) when it has a higher counter. */
+/**
+ * Which Z is "previous": the device's own latest, or the server's (bootstrap last_z) when it has a higher counter.
+ * `serverReportedThrough` = max(`storedFloor`, that server Z's date when it is the previous one). `storedFloor` = the
+ * highest server-reported day a device Z was computed with (saved in that Z's transaction, max-only) — so after
+ * server Z → device Z → device Z the server's days stay reported (never counted again as late entries), and a later
+ * bootstrap last_z with a lower counter never lowers it.
+ */
 export function resolvePreviousZ(
   device: PreviousZ | null,
   server: PreviousZ | null,
+  storedFloor: string | null = null,
 ): { previousZ: PreviousZ | null; serverReportedThrough: string | null } {
-  if (server && (!device || server.z_counter > device.z_counter)) return { previousZ: server, serverReportedThrough: server.business_date };
-  return { previousZ: device, serverReportedThrough: null };
+  if (server && (!device || server.z_counter > device.z_counter)) {
+    return { previousZ: server, serverReportedThrough: maxDay(storedFloor, server.business_date) };
+  }
+  return { previousZ: device, serverReportedThrough: storedFloor };
+}
+
+/** The later of two YYYY-MM-DD days (null = none). */
+export function maxDay(a: string | null, b: string | null): string | null {
+  if (a === null) return b;
+  if (b === null) return a;
+  return a > b ? a : b;
 }

@@ -20,6 +20,7 @@ import {
   figuresPayload,
   openReadingDays,
   readingBodyDraft,
+  maxDay,
   resolvePreviousZ,
   saleFiguresOf,
   zBodyDraft,
@@ -329,6 +330,52 @@ eq('open reading days', openReadingDays(input, D3), [D1, D3]);
   const z = computeReading({ day: D3, now: new Date(at(D3, 22)), previousZ: server, serverReportedThrough: D2, sales: [old, today], refunds: [], drawers: [] });
   eq('server-reported days are not late entries', z.entries.map((e) => e.client_uuid), ['s2']);
   eq('server chain continues', [z.zCounter, z.previousGrandTotal], [6, 1000]);
+}
+
+// ---- server Z → device Z → device Z: the server-reported floor is kept (no double count) ---------------------------
+{
+  const D0 = '2026-12-02';
+  const serverZ5: PreviousZ = { z_counter: 5, business_date: D0, new_grand_total: '1000.00' };
+  const old = sale('f0', D0, 9, payload({ lines: [{ sku_id: 3, quantity: 1, unit_price: '100.00' }] })); // server-reported
+  const d1 = sale('f1', D1, 9, payload({ lines: [{ sku_id: 3, quantity: 1, unit_price: '50.00' }] }));
+  const d2 = sale('f2', D2, 9, payload({ lines: [{ sku_id: 3, quantity: 1, unit_price: '20.00' }] }));
+  // Device Z #6 (D1): server Z #5 is previous → floor D0.
+  let floor: string | null = null;
+  const r6 = resolvePreviousZ(null, serverZ5, floor);
+  eq('floor: first device Z uses the server date', r6.serverReportedThrough, D0);
+  const z6 = computeReading({ day: D1, now: new Date(at(D1, 22)), previousZ: r6.previousZ, serverReportedThrough: r6.serverReportedThrough, sales: [old, d1], refunds: [], drawers: [] });
+  eq('floor: Z #6 counts only its day', z6.entries.map((e) => e.client_uuid), ['f1']);
+  floor = maxDay(floor, r6.serverReportedThrough); // what recordReading stores in the Z's transaction
+  const devZ6: PreviousZ = { z_counter: 6, business_date: D1, new_grand_total: centsText(z6.newGrandTotal) };
+  const asReported = (s: ReadingSale): ReadingSale => ({ ...s, reported_as: z6.localEntries.find((e) => e.client_uuid === s.client_uuid)?.role ?? null });
+  // Device Z #7 (D2): the device's Z is previous now (server still #5).
+  const r7 = resolvePreviousZ(devZ6, serverZ5, floor);
+  eq('floor: kept when the device Z is previous', r7.serverReportedThrough, D0);
+  const z7 = computeReading({ day: D2, now: new Date(at(D2, 22)), previousZ: r7.previousZ, serverReportedThrough: r7.serverReportedThrough, sales: [old, d1, d2].map(asReported), refunds: [], drawers: [] });
+  eq('floor: Z #7 does not count the server-reported sale again', z7.entries.map((e) => e.client_uuid), ['f2']);
+  eq('floor: Z #7 no late entries', z7.counts.late, 0);
+  eq('floor: Z #7 grand total = #6 + its day', z7.newGrandTotal, z6.newGrandTotal + d2.figures.amount + d2.figures.vat);
+  eq('floor: open days agree', openReadingDays({ previousZ: r7.previousZ, serverReportedThrough: r7.serverReportedThrough, sales: [old, d1, d2].map(asReported), refunds: [] }, D2), [D2]);
+  // Without the floor (the bug): the server-reported sale came back as a late entry.
+  const bug = computeReading({ day: D2, now: new Date(at(D2, 22)), previousZ: devZ6, serverReportedThrough: null, sales: [old, d1, d2].map(asReported), refunds: [], drawers: [] });
+  check('floor: without it the old sale would be double counted', bug.entries.some((e) => e.client_uuid === 'f0'));
+  // A later bootstrap last_z with a LOWER counter / older date never lowers the floor.
+  const lower: PreviousZ = { z_counter: 4, business_date: '2026-11-30', new_grand_total: '900.00' };
+  eq('floor: lower server last_z does not lower it', resolvePreviousZ(devZ6, lower, floor).serverReportedThrough, D0);
+  eq('floor: newer server Z with an older date keeps the higher floor', resolvePreviousZ(devZ6, { ...lower, z_counter: 9 }, floor).serverReportedThrough, D0);
+  eq('floor: newer server Z raises it', resolvePreviousZ(devZ6, { z_counter: 9, business_date: D2, new_grand_total: '1.00' }, floor).serverReportedThrough, D2);
+  eq('maxDay: max-only', [maxDay(D1, D0), maxDay(null, D0), maxDay(D0, null), maxDay(null, null)], [D1, D0, D0, null]);
+}
+
+// ---- first Z with documents of an earlier enrollment → refused --------------------------------------------------
+{
+  const s = sale('e1', D3, 9, payload({ lines: [{ sku_id: 3, quantity: 1, unit_price: '10.00' }] }));
+  const first = computeReading({ day: D3, now: new Date(at(D3, 22)), previousZ: null, serverReportedThrough: null, otherDeviceDocuments: 3, sales: [s], refunds: [], drawers: [] });
+  check('re-enrolled: first Z refused', zReadingProblem(first, D3)?.includes('earlier enrollment') === true, zReadingProblem(first, D3));
+  const firstClean = computeReading({ day: D3, now: new Date(at(D3, 22)), previousZ: null, serverReportedThrough: null, otherDeviceDocuments: 0, sales: [s], refunds: [], drawers: [] });
+  check('first Z without other devices → allowed', zReadingProblem(firstClean, D3) === null, zReadingProblem(firstClean, D3));
+  const withServer = computeReading({ day: D3, now: new Date(at(D3, 22)), previousZ: { z_counter: 5, business_date: D2, new_grand_total: '10.00' }, serverReportedThrough: D2, otherDeviceDocuments: 3, sales: [s], refunds: [], drawers: [] });
+  check('re-enrolled with bootstrap last_z → allowed', zReadingProblem(withServer, D3) === null, zReadingProblem(withServer, D3));
 }
 
 // ---- selling after a Z ------------------------------------------------------------------------------------------------

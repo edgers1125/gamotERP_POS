@@ -14,19 +14,19 @@ receipt carries one.
 | File | Owns |
 |---|---|
 | `src/bir/journal.ts` | PURE: journal kinds, `GENESIS_HASH`, `sha256Hex`, `nextJournalEntry`, `journalEntryHash`, `verifyJournalRun` / `verifyJournalChain` |
-| `src/bir/readings.ts` | PURE: `saleFiguresOf` (one sale's figures from its payload via the shared pricing), `computeReading` (THE device reading — mirrors backend `lib/bir-readings.ts computeReading`), `readingBodyDraft` / `zBodyDraft` / `figuresPayload`, `zReadingProblem`, `openReadingDays`, `resolvePreviousZ`, `zClosedReason` (selling after a Z; re-exported by `src/db/policy.ts`), drawer helpers |
+| `src/bir/readings.ts` | PURE: `saleFiguresOf` (one sale's figures from its payload via the shared pricing), `computeReading` (THE device reading — mirrors backend `lib/bir-readings.ts computeReading`), `readingBodyDraft` / `zBodyDraft` / `figuresPayload`, `zReadingProblem`, `openReadingDays`, `resolvePreviousZ` (+ stored server-reported floor, `maxDay`), `zClosedReason` (selling after a Z; re-exported by `src/db/policy.ts`), drawer helpers |
 | `src/bir/readingText.ts` | PURE: `readingTextLines` (the printed X / Z = the journaled `printed_text`), `reprintTextLines` |
 | `src/bir/readingContract.ts` | The v1 contract types below (`PosReadingOp`, payloads, results) + `lastZOf` (lenient bootstrap `terminal.bir.last_z`). Delete once W1 puts them in `@pos-api/contract` |
 | `src/bir/clockChange.ts` / `clockWatch.ts` | §B8: pure set-clock / time-zone detection (wall vs monotonic, 5 min) / the runtime check the sync engine calls each cycle |
 | `src/db/schema.ts` v6 | tables `journal` (append-only: UPDATE / DELETE triggers), `readings` (X / Z / reprints = their signed op queue), `z_reading_entries`; `local_refunds.return_number` / `device_id` |
-| `src/db/localStore.ts` | `appendJournal` (inside the caller's transaction) + journaling in `recordSale` / `recordVoid` / drawer ops / `recordLocalRefund`; readings API (see "Screen API"); `readZState` (previous Z, closed-through day); reading op queue |
+| `src/db/localStore.ts` | `appendJournal` (inside the caller's transaction) + journaling in `recordSale` / `recordVoid` / drawer ops / `recordLocalRefund`; readings API (see "Screen API"); `readZState` (previous Z, closed-through day, server-reported floor from meta `bir_server_reported_through:<terminalId>`); `recordReading` builds + stores in ONE `withDb` scope under `counterLock`; reading op queue |
 | `src/sync/syncEngine.ts` | `pushReadings` (POST /pos/readings after the outbox), `SyncStatus.readings`, `checkClockChange` per cycle |
 | `src/api/client.ts` | `api.readings(ops)` |
 | `src/screens/BirReadingsScreen.tsx` | Top-bar section "Readings" (route `Readings`, App.tsx; not registered on attendance-only tablets): business-day chips (open days + today), X / Z preview (monospace, as printed; warnings, late documents), Print X / Print Z (Z: confirm dialog; disabled with the preview's `problem` shown), record → print (no printer / print error: recorded + shown on screen), past readings / reprints (View, Reprint → `recordReprint`), Verify journal, queue status. Never selling-blocked |
 | `src/components/bir/readingQueue.ts` | Pure wording: `readingQueueSummary(SyncStatus.readings)` (incl. "waiting for the server to accept readings"), `readingRowBadge` — used by the Readings and Check-in screens |
 | `src/screens/ReceiptScreen.tsx` `doPrint` | Every reprint (any print after the first, or opened with `reprint`) → `recordReprint({ document: 'RECEIPT', printedText })` BEFORE printing the returned lines |
 | `src/screens/SyncStatusScreen.tsx` | Check-in → "BIR readings" group: queue summary, unsent / waiting / rejected, last error, "Waiting for the server to accept readings" banner when `serverNotReady` (hidden on attendance-only tablets) |
-| `scripts/readings-selftest.ts` | sha256 vs Node, chain + tamper, sale figures, roles / identities / late / open days, GROSS chain + gapless counter, first-Z opening, server last_z, Z rules, text width, clock |
+| `scripts/readings-selftest.ts` | sha256 vs Node, chain + tamper, sale figures, roles / identities / late / open days, GROSS chain + gapless counter, first-Z opening, server last_z, server-reported floor (server Z → device Z → device Z), re-enrolled first Z refused, Z rules, text width, clock |
 
 ## Rules
 
@@ -42,9 +42,16 @@ receipt carries one.
   READING_MISMATCH).
 - **Z:** one per business day per terminal (unique index), gapless counter, GROSS grand total never decreasing.
   Previous Z = the device's own latest, or bootstrap `terminal.bir.last_z` when its counter is higher (then every document
-  of a day up to that Z's date counts as reported by the server). No previous Z anywhere → FIRST Z: everything before the
-  day folds into the opening grand total (roles OPENING / OPENING_VOIDED stay on the device, never sent) — so the first
-  Z's `previous_grand_total` is that opening gross (0.00 on a new device), exactly as the server's first Z.
+  of a day up to that Z's date counts as reported by the server). **Server-reported floor:** a device Z computed with
+  such a server date saves it (meta `bir_server_reported_through:<terminalId>`, max-only, in the Z's transaction);
+  every later reading uses max(that floor, the current server date) — `resolvePreviousZ(device, server, storedFloor)` —
+  so server Z → device Z → device Z never counts the server's days again as late entries, and a later bootstrap
+  last_z with a lower counter never lowers it (`openReadingDays` uses the same value). No previous Z anywhere → FIRST Z:
+  everything before the day folds into the opening grand total (roles OPENING / OPENING_VOIDED stay on the device, never
+  sent) — so the first Z's `previous_grand_total` is that opening gross (0.00 on a new device), exactly as the server's
+  first Z. **First Z refused on a re-enrolled tablet:** while the local DB holds sales / refunds of another `device_id`
+  (an earlier enrollment — never on this device's readings) a FIRST Z is refused (`zReadingProblem`: "check in online
+  so the server's last Z-reading is loaded"); with bootstrap last_z it isn't a first Z, so it continues the server chain.
   Z of a day ≤ the last Z's day → refused; a day with unreported sales before it (`open_days_before`) → Z the older day
   first. A Z needs a signed-in cashier.
 - **Selling after a Z (decision to confirm with the owner):** a business day closed by a Z takes no more sales on the

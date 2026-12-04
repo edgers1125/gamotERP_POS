@@ -49,6 +49,7 @@ import {
   computeReading,
   drawerOverlapsDay,
   drawerTallyUntil,
+  maxDay,
   openReadingDays,
   readingBodyDraft,
   resolvePreviousZ,
@@ -139,6 +140,9 @@ const META_LAST_CHECK_IN = 'last_check_in_at';
 const META_INACTIVE = 'inactive';
 // Clock watch (§B8, src/bir/clockChange.ts): the reference sample (JSON ClockSample) a set clock is measured against.
 const META_CLOCK_SAMPLE = 'clock_sample';
+// BIR readings: per terminal (`<prefix><terminalId>`), the highest business day a SERVER Z reported, as applied by a
+// device Z (YYYY-MM-DD; max-only, written in that Z's transaction) — `resolvePreviousZ` storedFloor.
+const META_SERVER_REPORTED_THROUGH = 'bir_server_reported_through:';
 
 type SyncState = LocalSale['sync_status'];
 
@@ -538,7 +542,8 @@ async function readZState(conn: Conn): Promise<{
   if (!terminal) return { terminal: null, previousZ: null, serverReportedThrough: null, zClosedThrough: null };
   const device = await readDeviceLastZ(conn, terminal.id);
   const server = lastZOf(bootstrap);
-  const resolved = resolvePreviousZ(device, server);
+  const floor = await readMeta(conn, META_SERVER_REPORTED_THROUGH + terminal.id);
+  const resolved = resolvePreviousZ(device, server, floor && /^\d{4}-\d{2}-\d{2}$/.test(floor) ? floor : null);
   const dates = [device?.business_date, server?.business_date].filter((d): d is string => !!d).sort();
   return { terminal, ...resolved, zClosedThrough: dates[dates.length - 1] ?? null };
 }
@@ -623,8 +628,17 @@ async function readReadingInput(conn: Conn, day: string, now: Date): Promise<{ i
         ? null
         : saleFiguresOf(json<SalePayload>(r.payload_json), flagsOf(r.receipt_json)),
   }));
+  // Documents of an earlier enrollment (other device_id) — never on a reading; they block a FIRST Z (zReadingProblem).
+  const other = rows(
+    await conn.execute(
+      `SELECT (SELECT COUNT(*) FROM sales WHERE device_id <> ?)
+            + (SELECT COUNT(*) FROM local_refunds WHERE device_id IS NOT NULL AND device_id <> ?) AS n`,
+      [enrollment.device_id, enrollment.device_id],
+    ),
+  )[0];
+  const otherDeviceDocuments = other ? num(other.n) : 0;
   const drawers: ReadingDrawerInput[] = [];
-  const sessionRows = rows(await conn.execute('SELECT * FROM cash_drawer_sessions WHERE pos_terminal_id = ? ORDER BY opened_at', [terminal.id]));
+  const sessionRows =rows(await conn.execute('SELECT * FROM cash_drawer_sessions WHERE pos_terminal_id = ? ORDER BY opened_at', [terminal.id]));
   for (const sr of sessionRows) {
     const s = drawerSessionFromRow(sr);
     if (!drawerOverlapsDay(s, day)) continue;
@@ -641,7 +655,7 @@ async function readReadingInput(conn: Conn, day: string, now: Date): Promise<{ i
     });
   }
   return {
-    input: { day, now, previousZ: z.previousZ, serverReportedThrough: z.serverReportedThrough, sales, refunds, drawers },
+    input: { day, now, previousZ: z.previousZ, serverReportedThrough: z.serverReportedThrough, otherDeviceDocuments, sales, refunds, drawers },
     terminal,
     deviceId: enrollment.device_id,
   };
@@ -671,6 +685,8 @@ interface BuiltReading {
   problem: string | null;
   terminal: PosTerminalInfo;
   deviceId: number;
+  /** The server-reported floor the reading was computed with (ReadingInput.serverReportedThrough). */
+  reportedThrough: string | null;
 }
 
 /** Computes (never records) an X / Z of `opts.businessDate` (default: X → today, Z → the oldest open day / today). */
@@ -709,7 +725,7 @@ async function buildReading(
     terminalName: terminal.name,
   });
   const problem = kind === 'Z' ? zReadingProblem(computed, today) : null;
-  return { kind, computed, draft, lines, problem, terminal, deviceId };
+  return { kind, computed, draft, lines, problem, terminal, deviceId, reportedThrough: input.serverReportedThrough };
 }
 
 // ---- catalog item cache (in memory, rebuilt from SQL on demand) ----------------------------------------------------
@@ -1845,19 +1861,21 @@ export const localStore: LocalStore & LocalStoreExtras = {
   },
 
   recordReading(kind, opts) {
-    // Under counterLock: no sale is numbered between computing the reading and storing it.
+    // Under counterLock: no sale is numbered between computing the reading and storing it. Build + insert also run in
+    // ONE withDb scope (exclusive use of the connection), so no other write — e.g. recordLocalRefund, which doesn't take
+    // counterLock — can land between computing the reading and storing it.
     return counterLock.run(async () => {
       if (kind === 'Z' && opts.userId === null) throw new Error('A cashier must be signed in to print the Z-reading.');
       const stamp = await stampClock();
-      const b = await withDb((conn) => buildReading(conn, kind, opts, stamp));
-      if (b.problem) throw new Error(b.problem);
       const type = kind === 'Z' ? 'Z_READING' : 'X_READING';
       const clientUuid = Crypto.randomUUID();
       const createdAt = stamp.at.toISOString();
-      const printedText = b.lines.join('\n');
       let payload: PosXReadingPayload | PosZReadingPayload | null = null;
-      await withDb((conn) =>
-        conn.transaction(async (tx) => {
+      const b = await withDb(async (conn) => {
+        const b = await buildReading(conn, kind, opts, stamp);
+        if (b.problem) throw new Error(b.problem);
+        const printedText = b.lines.join('\n');
+        await conn.transaction(async (tx) => {
           if (kind === 'Z') {
             // Re-checked inside the transaction (the unique indexes would refuse it too).
             const last = await readDeviceLastZ(tx, b.terminal.id);
@@ -1899,10 +1917,20 @@ export const localStore: LocalStore & LocalStoreExtras = {
                 [clientUuid, e.client_uuid, e.role, e.sale_date],
               );
             }
+            // Keep the server-reported floor this Z was computed with (max-only), so the next device Z — when the
+            // bootstrap last_z is no longer ahead — still treats those days as reported (resolvePreviousZ).
+            const srt = b.reportedThrough;
+            if (srt !== null) {
+              const key = META_SERVER_REPORTED_THROUGH + b.terminal.id;
+              const cur = rows(await tx.execute('SELECT value FROM meta WHERE key = ?', [key]))[0];
+              const next = maxDay(cur ? strOrNull(cur.value) : null, srt);
+              await tx.execute('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)', [key, next]);
+            }
           }
           payload = JSON.parse(payloadJson) as PosXReadingPayload | PosZReadingPayload;
-        }),
-      );
+        });
+        return b;
+      });
       emitLocalStoreEvent('enqueued');
       return { client_uuid: clientUuid, type, payload: payload!, lines: b.lines, warnings: b.computed.warnings };
     });
