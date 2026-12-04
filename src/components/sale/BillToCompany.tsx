@@ -11,7 +11,7 @@ import { api } from '../../api/client';
 import { Button, TextField } from '../../ui/components';
 import { makeStyles, useThemeColors } from '../../ui/brandTheme';
 import { radius, spacing } from '../../ui/theme';
-import { buyerTinOf, companyRates, ratesOf, type BillToDraft, type BillingFigures } from '../../sale/billing';
+import { buyerTinOf, companyRates, ratesOf, withholdingLabelOf, type BillToDraft, type BillingFigures } from '../../sale/billing';
 import { cleanDecimalInput, formatPeso } from '../../sale/money';
 import { HintText, Sheet, SummaryRow } from './ui';
 import { canSearchClients } from './ClientSearch';
@@ -77,12 +77,15 @@ export function BillToCompany({
   online,
   onChange,
   disabled,
+  sellerVatRegistered,
 }: {
   bill: BillToDraft | null;
   figures: BillingFigures | null;
   online: boolean;
   onChange: (bill: BillToDraft | null) => void;
   disabled?: boolean;
+  /** The sale's VAT mode (cart `pricesIncludeVat`): a non-VAT seller to a GOVERNMENT buyer withholds PT 3 %, not VAT 5 %. */
+  sellerVatRegistered: boolean;
 }) {
   const styles = useStyles();
   const [searching, setSearching] = useState(false);
@@ -114,11 +117,12 @@ export function BillToCompany({
   }
 
   const c = bill.company;
-  const rates = ratesOf(bill);
+  const rates = ratesOf(bill, sellerVatRegistered);
+  const partName = rates.businessTax === 'PT' ? 'PT' : 'VAT';
   const overridden = bill.override !== null;
   const tin = buyerTinOf(bill);
   const setOverride = (patch: Partial<NonNullable<BillToDraft['override']>>) => {
-    const cr = companyRates(c);
+    const cr = companyRates(c, sellerVatRegistered);
     const cur = bill.override ?? { ewtRate: cr.ewtRate.toFixed(2), vatRate: cr.vatRate.toFixed(2), reason: '' };
     onChange({ ...bill, override: { ...cur, ...patch } });
   };
@@ -149,11 +153,11 @@ export function BillToCompany({
       )}
 
       <Text style={[styles.meta, { marginTop: spacing.sm }]}>
-        Withholding: {overridden ? `EWT ${rates.ewtRate}% + VAT ${rates.vatRate}% (changed)` : c.withholding_label}
+        Withholding: {overridden ? `EWT ${rates.ewtRate}% + ${partName} ${rates.vatRate}% (changed)` : c.withholding_label}
       </Text>
       {figures ? (
         <View style={{ marginTop: spacing.xs }}>
-          <SummaryRow label="Less: Withholding Tax" value={formatPeso(-figures.amounts.amount)} tone="muted" />
+          <SummaryRow label={withholdingLabelOf(figures)} value={formatPeso(-figures.amounts.amount)} tone="muted" />
         </View>
       ) : null}
 
@@ -162,14 +166,14 @@ export function BillToCompany({
           <View style={styles.rateRow}>
             <TextField
               label="EWT %"
-              value={bill.override?.ewtRate ?? companyRates(c).ewtRate.toFixed(2)}
+              value={bill.override?.ewtRate ?? companyRates(c, sellerVatRegistered).ewtRate.toFixed(2)}
               onChangeText={(t) => setOverride({ ewtRate: cleanDecimalInput(t) })}
               keyboardType="decimal-pad"
               containerStyle={styles.flex}
             />
             <TextField
-              label="VAT withheld %"
-              value={bill.override?.vatRate ?? companyRates(c).vatRate.toFixed(2)}
+              label={`${partName} withheld %`}
+              value={bill.override?.vatRate ?? companyRates(c, sellerVatRegistered).vatRate.toFixed(2)}
               onChangeText={(t) => setOverride({ vatRate: cleanDecimalInput(t) })}
               keyboardType="decimal-pad"
               containerStyle={styles.flex}

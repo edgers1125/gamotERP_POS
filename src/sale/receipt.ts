@@ -210,6 +210,11 @@ export function buildReceipt(
           vatRate: Number(p.withholding.vat_rate),
           ewtAmount: toCents(Number(p.withholding.ewt_amount)),
           vatAmount: toCents(Number(p.withholding.vat_amount)),
+          // The label ("PT 3%", "; no EWT ≤ ₱10,000"): a POS sale is always EWT mode AUTO, so the shared label reads the
+          // floor from the stored EWT amount. PT = a non-VAT seller (the sale's own frozen VAT mode) whose "VAT part" is
+          // non-zero — with no VAT Sales, only a GOVERNMENT buyer's percentage tax can be (the payload has no company type).
+          ewtMode: 'AUTO' as const,
+          businessTax: p.prices_include_vat === false && toCents(Number(p.withholding.vat_amount)) !== 0 ? ('PT' as const) : ('VAT' as const),
         }
       : null,
     reprintedAt: opts.reprint ? new Date() : null,

@@ -120,7 +120,7 @@ export async function completeSale(input: {
   if (needsApproval && !approval) throw new Error('The discount needs an approver and their code.');
   const statutoryOn = state.statutory !== null;
   // "Bill to company" (BIR Phase 1): the withholding on these totals (shared maths); none = old behaviour, no new fields.
-  const billProblem = billingProblem(state.billTo, totals);
+  const billProblem = billingProblem(state.billTo, totals, state.pricesIncludeVat);
   if (billProblem) throw new Error(billProblem);
   const billing = withholdingFigures(totals, state.billTo, state.pricesIncludeVat);
   // Prescription (Rx step): the local checks on the sale day (the online check ran on the screen before this).

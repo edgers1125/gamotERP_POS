@@ -6,8 +6,11 @@
 import type { PosClientCompany, SalePayload } from '@pos-api/contract';
 import {
   computeWithholding,
-
+  effectiveWithholdingRates,
   sameWithholdingRates,
+  withholdingBusinessTax,
+  withholdingEwtFloor,
+  withholdingLabelText,
   withholdingRatesValid,
   withholdingVatableBase,
   WITHHOLDING_MAX_EWT_RATE,
@@ -37,9 +40,19 @@ export interface BillToDraft {
   override: WithholdingOverrideDraft | null;
 }
 
-/** The rates the company's setting means (the server's effective rates, sent as percent strings). */
-export function companyRates(company: PosClientCompany): WithholdingRates {
-  return { ewtRate: Number(company.ewt_rate) || 0, vatRate: Number(company.vat_rate) || 0 };
+// Government buyer (GamotERP docs/plans/withholding-ewt-floor.md; server lib/sale-withholding.ts): the ₱10,000 EWT floor
+// and, for a NON-VAT seller, PT 3 % on the total net of VAT instead of VAT 5 % (businessTax 'PT') both follow the
+// company's withholding TYPE — also under the cashier's rate override. A POS sale is always EWT mode AUTO.
+// `sellerVatRegistered` below = the sale's frozen VAT mode (bootstrap receipt.vat_registered = cart `pricesIncludeVat`).
+
+/**
+ * The rates the company's setting means: the shared `effectiveWithholdingRates` on its TYPE (+ floor / business tax).
+ * CUSTOM takes the server's rate strings (= its own rates); a preset is derived from the type, because the server's
+ * `ewt_rate` / `vat_rate` strings are worked out WITHOUT the seller's VAT status (GOVERNMENT always says VAT 5 %), while
+ * the server recomputes a synced sale WITH it (PT 3 % for a non-VAT seller).
+ */
+export function companyRates(company: PosClientCompany, sellerVatRegistered: boolean): WithholdingRates {
+  return effectiveWithholdingRates(company.withholding_type, Number(company.ewt_rate) || 0, Number(company.vat_rate) || 0, { sellerVatRegistered });
 }
 
 /** Typed percents → rates (NaN when blank / junk, which `withholdingRatesValid` refuses). */
@@ -48,32 +61,56 @@ export function overrideRates(o: WithholdingOverrideDraft): WithholdingRates {
   return { ewtRate: n(o.ewtRate), vatRate: n(o.vatRate) };
 }
 
-/** The rates in force for this draft (override when set and readable, else the company's). */
-export function ratesOf(bill: BillToDraft): WithholdingRates {
-  if (!bill.override) return companyRates(bill.company);
+/**
+ * The rates in force for this draft (override when set and readable, else the company's). An override changes only the
+ * two percents — the floor and the business tax stay the company TYPE's (as the server).
+ */
+export function ratesOf(bill: BillToDraft, sellerVatRegistered: boolean): WithholdingRates {
+  const company = companyRates(bill.company, sellerVatRegistered);
+  if (!bill.override) return company;
   const r = overrideRates(bill.override);
-  return withholdingRatesValid(r) ? r : companyRates(bill.company);
+  if (!withholdingRatesValid(r)) return company;
+  return {
+    ...r,
+    businessTax: withholdingBusinessTax(bill.company.withholding_type, sellerVatRegistered),
+    ewtFloor: withholdingEwtFloor(bill.company.withholding_type),
+  };
 }
 
 export interface BillingFigures {
   rates: WithholdingRates;
   amounts: WithholdingAmounts;
+  /** The company's own rates for this seller (what `override_reason` is judged against). */
+  companyRates: WithholdingRates;
 }
 
 /**
- * The withholding on the cart's totals: EWT on (grand total − VAT), the VAT part on VAT Sales (the shared
- * `withholdingVatableBase` over the priced lines; a non-VAT seller has none). `sellerVatRegistered` = the bootstrap's
+ * The withholding on the cart's totals: EWT on (grand total − VAT) unless the GOVERNMENT floor applies (AUTO), the VAT
+ * part on VAT Sales (the shared `withholdingVatableBase` over the priced lines; a non-VAT seller has none) — or, non-VAT
+ * seller to a GOVERNMENT buyer, PT on the total net of VAT. `sellerVatRegistered` = the bootstrap's
  * `receipt.vat_registered` (= `pricesIncludeVat`).
  */
 export function withholdingFigures(totals: SaleTotals, bill: BillToDraft | null, sellerVatRegistered: boolean): BillingFigures | null {
   if (!bill) return null;
-  const rates = ratesOf(bill);
+  const rates = ratesOf(bill, sellerVatRegistered);
   const vatableBase = withholdingVatableBase(
     totals.lines.map((l) => ({ taxableBase: l.taxableBase, isVatable: l.isVatable, isStatutory: l.isStatutory, statutoryVatExempt: l.statutoryVatExempt })),
     { sellerVatRegistered },
   );
-  const amounts = computeWithholding({ grandTotal: totals.grandTotal, totalVat: totals.totalVat, vatableBase }, rates);
-  return { rates, amounts };
+  // A POS sale is always EWT mode AUTO (only the web sale may force EWT on / off).
+  const amounts = computeWithholding({ grandTotal: totals.grandTotal, totalVat: totals.totalVat, vatableBase }, rates, { ewtMode: 'AUTO' });
+  return { rates, amounts, companyRates: companyRates(bill.company, sellerVatRegistered) };
+}
+
+/** "Less: Withholding Tax (EWT 1% + VAT 5%)" — the receipt's own label (shared): "PT 3%", "; no EWT ≤ ₱10,000". */
+export function withholdingLabelOf(figures: BillingFigures): string {
+  return withholdingLabelText({
+    ewtRate: figures.rates.ewtRate,
+    vatRate: figures.rates.vatRate,
+    businessTax: figures.rates.businessTax ?? 'VAT',
+    ewtMode: 'AUTO',
+    ewtAmount: figures.amounts.ewtAmount,
+  });
 }
 
 /** What the payments must add up to: the grand total less the withholding (grand total when there is none). */
@@ -88,7 +125,7 @@ export function buyerTinOf(bill: BillToDraft): string | null {
 }
 
 /** Why the company buyer can't be charged yet (null = ready / no company). */
-export function billingProblem(bill: BillToDraft | null, totals: SaleTotals): string | null {
+export function billingProblem(bill: BillToDraft | null, totals: SaleTotals, sellerVatRegistered: boolean): string | null {
   if (!bill) return null;
   if (totals.grandTotal >= BUYER_TIN_REQUIRED_FROM && buyerTinOf(bill) === null) {
     return 'Enter the company’s TIN — it is required on an invoice of ₱1,000 or more.';
@@ -98,7 +135,7 @@ export function billingProblem(bill: BillToDraft | null, totals: SaleTotals): st
     if (!withholdingRatesValid(r)) {
       return `Withholding rates: EWT 0–${WITHHOLDING_MAX_EWT_RATE}% and VAT 0–${WITHHOLDING_MAX_VAT_RATE}%, at most 2 decimals.`;
     }
-    if (!sameWithholdingRates(r, companyRates(bill.company)) && bill.override.reason.trim() === '') {
+    if (!sameWithholdingRates(r, companyRates(bill.company, sellerVatRegistered)) && bill.override.reason.trim() === '') {
       return 'Enter the reason for changing the withholding rates.';
     }
   }
@@ -113,7 +150,7 @@ const percent = (n: number) => n.toFixed(2);
  */
 export function billingPayload(bill: BillToDraft | null, figures: BillingFigures | null): Pick<SalePayload, 'client_company_id' | 'buyer_tin' | 'withholding'> | Record<string, never> {
   if (!bill || !figures) return {};
-  const differs = !sameWithholdingRates(figures.rates, companyRates(bill.company));
+  const differs = !sameWithholdingRates(figures.rates, figures.companyRates);
   const typed = (bill.company.tin ?? '').trim() === '' ? bill.tin.trim() : '';
   return {
     client_company_id: bill.company.id,

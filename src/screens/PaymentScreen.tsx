@@ -231,7 +231,7 @@ export function PaymentScreen({ navigation }: PaymentScreenProps) {
         </View>
 
         <View style={[styles.right, !wide && styles.rightStacked]}>
-          <BillToCompany bill={cart.billTo} figures={billing} online={sync.online} onChange={cart.setBillTo} disabled={busy} />
+          <BillToCompany bill={cart.billTo} figures={billing} online={sync.online} onChange={cart.setBillTo} disabled={busy} sellerVatRegistered={cart.pricesIncludeVat} />
           {billing ? (
             <Text style={styles.withheld}>
               Total {formatPeso(totals.grandTotal)} − withholding {formatPeso(billing.amounts.amount)}

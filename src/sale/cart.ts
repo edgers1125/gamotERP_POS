@@ -502,7 +502,7 @@ export function cartProblem(state: CartState, totals: SaleTotals): string | null
     const c = newClientProblem(state.client);
     if (c) return c;
   }
-  const billing = billingProblem(state.billTo, totals);
+  const billing = billingProblem(state.billTo, totals, state.pricesIncludeVat);
   if (billing) return billing;
   if (state.note.trim().length > 500) return 'The note must be 500 characters or fewer.';
   return null;
