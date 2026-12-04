@@ -12,6 +12,7 @@ are the shared `@shared/statutory-rules` + shared pricing; the company's rules c
 | `src/sale/statutory.ts` | `StatutoryDraft`, config (`offeredStatutoryTypes`, `statutoryRuleText`), `statutoryProblem`, `clientStatutoryBlock(client, config)`, payload |
 | `src/sale/cartMath.ts` (re-exported by `cart.ts`) | `saleCards`, `multiCard`, `lineEligibleFor`, `lineCardOptions`, `lineStatutoryType`, `cardDiscountName`, `statutoryDiscountRows`, `statutoryCardsProblem` |
 | `src/components/sale/ClientDialog.tsx` | card 0 (the client's card): "Statutory discount" panel |
+| `src/components/sale/CardTinField.tsx` | "Card holder's TIN (optional)" field on every card — used by both dialogs |
 | `src/components/sale/SoloParentFields.tsx` | Solo Parent block (booklet no., children list, "prescription is in the child's name") — used by both dialogs |
 | `src/components/sale/ExtraCardDialog.tsx` | one further card (add / edit / remove), no phone / sex / address |
 | `src/components/sale/CartLineRow.tsx` | per-line card picker, card chip / note, Promo-vs-card choice |
@@ -19,7 +20,7 @@ are the shared `@shared/statutory-rules` + shared pricing; the company's rules c
 | `src/screens/PaymentScreen.tsx` | every card (type + ID), "<card> chosen over the promo" |
 | `src/screens/SettingsScreen.tsx` | "Statutory discounts" group: the company's rules read-only (rate · VAT per type, cards per sale) — edited on the web only |
 | `src/components/sale/ProductSearch.tsx` | "SC/PWD" and "Solo Parent" badges on product tiles |
-| `scripts/statutory-selftest.ts` | maths / rules self-test (65 checks) |
+| `scripts/statutory-selftest.ts` | maths / rules self-test (75 checks) |
 
 ## Screen behaviour
 
@@ -35,4 +36,12 @@ are the shared `@shared/statutory-rules` + shared pricing; the company's rules c
 - **Per-line picker** (CartLineRow): only when `multiCard(cart)` and the line has `lineCardOptions`; one chip per card +
   "No card"; calls `setLineCard`. Chip / notes use `cardDiscountName(type, rule)`; the promo choice is "Promo or <card>"
   with `scPwdComparison(line, rule.ratePercent)`.
+- **Card holder's TIN** (BIR plan §9 item 4; contract `SaleStatutoryPayload.tin`): optional field on EVERY card (ClientDialog
+  card 0 + ExtraCardDialog, `CardTinField`), draft `StatutoryDraft.tin`. Checked with the shared `@shared/tin-format`
+  `parseTin` (9 / 12 / 14 digits, dashes / spaces ok); unreadable → `TIN_FORMAT_MESSAGE` under the field (`statutoryTinWarning`)
+  but NEVER blocks the card or the sale. `statutoryPayload` sends the formatted value when readable and OMITS `tin` when blank
+  or unreadable (decision: the tablet doesn't send an unreadable TIN for the server to flag). A record-matched client never
+  pre-fills it (`draftFromClient` → '' — not stored on the client). Receipt: `receipt.ts` passes `holderTin` per card into
+  the shared `assembleReceipt` (card 0's fills `customer_block.tin` when no buyer company — the existing "TIN:" line); with
+  several cards each block prints "TIN: <tin>" when non-null (`receiptTextLines` + `ReceiptView`, as web `SalesReceipt.tsx`).
 - Keep the user-facing wording "Statutory discount" / the type label; "SC/PWD" stays only on the product-search eligibility badge.

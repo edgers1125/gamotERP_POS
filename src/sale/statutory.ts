@@ -5,6 +5,7 @@
 // rules from the cached bootstrap (`statutoryConfigOf`) and the checks the server would otherwise flag at sync.
 import { businessToday } from '@shared/business-day';
 import { normalizePhone } from '@shared/phone';
+import { parseTin, TIN_FORMAT_MESSAGE } from '@shared/tin-format';
 import {
   DEFAULT_STATUTORY_RULES,
   STATUTORY_TYPES,
@@ -120,6 +121,9 @@ export interface StatutoryDraft {
   bookletNumber: string;
   children: SoloParentChildDraft[];
   rxInChildName: boolean;
+  // The card holder's TIN "if any" (BIR plan §9 item 4) — optional on every card type, never required for the discount.
+  // Kept as typed; `statutoryPayload` sends the `@shared/tin-format` parseTin form. Never pre-filled from a client record.
+  tin: string;
   // Optional extras for the cardholder's client record (SaleStatutoryPayload phone_number / address / sex). Sent only
   // when filled; a new client gets them, an existing client only has what it lacks filled (never overwritten).
   phone: string;
@@ -141,6 +145,7 @@ export const EMPTY_STATUTORY: StatutoryDraft = {
   bookletNumber: '',
   children: [],
   rxInChildName: false,
+  tin: '',
   phone: '',
   sex: '',
   address: EMPTY_ADDRESS,
@@ -277,6 +282,14 @@ export function clientStatutoryBlock(c: PosClient, config: StatutoryConfig = LEG
   return null;
 }
 
+/**
+ * The warning under "Card holder's TIN (optional)": TIN_FORMAT_MESSAGE when something unreadable is typed, else null.
+ * Only a warning — it never blocks the card or the sale (see `statutoryPayload`).
+ */
+export function statutoryTinWarning(d: Pick<StatutoryDraft, 'tin'>): string | null {
+  return parseTin(d.tin).ok ? null : TIN_FORMAT_MESSAGE;
+}
+
 /** The server refuses a sale whose existing client is on record with a DIFFERENT card (mirrors lib/statutory-client.ts). */
 export function statutoryClientConflict(d: StatutoryDraft, client: PosClient | null): string | null {
   if (!clientHasStatutory(client) || d.idNumber.trim() === '') return null;
@@ -298,6 +311,7 @@ export function draftFromClient(c: PosClient, base: StatutoryDraft = EMPTY_STATU
     bookletNumber: c.statutory_booklet_number ?? base.bookletNumber,
     children: base.children,
     rxInChildName: base.rxInChildName,
+    tin: '', // never from the client record (the TIN isn't stored on the client — server rule)
     phone: base.phone,
     sex: base.sex,
     address: base.address,
@@ -312,6 +326,8 @@ export function statutoryPayload(d: StatutoryDraft, rule: StatutoryTypeRule | nu
   const phone = normalizePhone(d.phone); // canonical (`@shared/phone`)
   const a = d.address;
   const address = addressStarted(a) && missingAddressFields(a).length === 0 ? a : null;
+  const parsedTin = parseTin(d.tin ?? ''); // ?? '': a draft kept from before the field existed
+  const tin = parsedTin.ok ? parsedTin.value : null;
   return {
     type: d.type,
     id_number: normalizeIdNumber(d.idNumber),
@@ -329,6 +345,10 @@ export function statutoryPayload(d: StatutoryDraft, rule: StatutoryTypeRule | nu
           rx_in_child_name: d.rxInChildName,
         }
       : {}),
+    // Card holder's TIN: sent in the stored form ("123-456-789[-000|-00000]") when readable; OMITTED when blank or
+    // unreadable. Decision: the tablet omits an unreadable TIN rather than sending it for the server to flag
+    // (CARD_TIN_UNREADABLE) — the cashier already saw TIN_FORMAT_MESSAGE, and the sale is never blocked for it.
+    ...(tin ? { tin } : {}),
     // Extras only when filled.
     ...(phone ? { phone_number: phone } : {}),
     ...(d.sex ? { sex: d.sex } : {}),

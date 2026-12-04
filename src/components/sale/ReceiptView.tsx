@@ -228,6 +228,7 @@ export function ReceiptView({ data }: { data: ReceiptData }) {
             <T style={bold}>{card.customer_type_label}</T>
             <WriteOnLine label={card.id_label} value={card.id_number} />
             <WriteOnLine label="Name" value={card.holder_name} />
+            {card.tin ? <WriteOnLine label="TIN" value={card.tin} /> : null}
             {card.solo_parent ? <WriteOnLine label="SP Booklet No" value={card.solo_parent.booklet_number} /> : null}
             {card.solo_parent?.children.map((child, ci) => <WriteOnLine key={ci} label="Child" value={child} />)}
             <WriteOnLine label="Signature" value={null} />

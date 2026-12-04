@@ -42,6 +42,7 @@ import {
 import { statutoryIdHasExpiry, statutoryIdNeedsExpiry } from '@shared/statutory-rules';
 import { canSearchClients, clientLookupUnavailableReason } from './ClientSearch';
 import { EMPTY_CHILD, SoloParentFields } from './SoloParentFields';
+import { CardTinField } from './CardTinField';
 import { ErrorText, HintText, SectionTitle, Segmented, Sheet } from './ui';
 
 type CardChoice = 'NONE' | StatutoryType;
@@ -144,6 +145,8 @@ export function ClientDialog({
   const [bookletNumber, setBookletNumber] = useState('');
   const [children, setChildren] = useState<SoloParentChildDraft[]>([EMPTY_CHILD]);
   const [rxInChildName, setRxInChildName] = useState(false);
+  // Card holder's TIN (optional; never pre-filled from a matched client — it isn't stored on the client).
+  const [tin, setTin] = useState('');
   const [phone, setPhone] = useState('');
   const [first, setFirst] = useState('');
   const [middle, setMiddle] = useState('');
@@ -185,6 +188,7 @@ export function ClientDialog({
     setBookletNumber(statutory?.bookletNumber ?? '');
     setChildren(statutory && statutory.children.length > 0 ? statutory.children : [EMPTY_CHILD]);
     setRxInChildName(statutory?.rxInChildName ?? false);
+    setTin(statutory?.tin ?? '');
     setTouched(false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [visible]);
@@ -306,6 +310,7 @@ export function ClientDialog({
           bookletNumber: card === 'SOLO_PARENT' ? bookletNumber : '',
           children: card === 'SOLO_PARENT' ? children : [],
           rxInChildName: card === 'SOLO_PARENT' && rxToggle ? rxInChildName : false,
+          tin,
           firstName: first,
           middleName: middle,
           lastName: last,
@@ -475,6 +480,10 @@ export function ClientDialog({
                       ) : (
                         <View style={styles.cell} />
                       )}
+                    </View>
+                    <View style={styles.row}>
+                      <CardTinField value={tin} onChange={setTin} style={styles.cell} />
+                      <View style={styles.cell} />
                     </View>
                     {card === 'SOLO_PARENT' ? (
                       <SoloParentFields

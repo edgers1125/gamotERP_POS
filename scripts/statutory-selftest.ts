@@ -15,17 +15,20 @@
 // Exit code 0 = all passed, 1 = a check failed.
 import type { PosBootstrap, PosClient, SalePayload } from '@pos-api/contract';
 import { assignStatutoryLines, STATUTORY_TYPES, type StatutoryType } from '@shared/statutory-rules';
+import { TIN_FORMAT_MESSAGE } from '@shared/tin-format';
 import type { CartLine, CartState } from '../src/sale/cart';
 import { cartTotals, lineStatutoryType, multiCard, statutoryCardsProblem, statutoryDiscountRows, statutoryPayloadFields } from '../src/sale/cartMath';
 import { scPwdComparison } from '../src/sale/promos';
 import {
   clientStatutoryBlock,
+  draftFromClient,
   EMPTY_STATUTORY,
   LEGACY_STATUTORY_CONFIG,
   offeredStatutoryTypes,
   statutoryConfigOf,
   statutoryPayload,
   statutoryProblem,
+  statutoryTinWarning,
   type StatutoryConfig,
   type StatutoryDraft,
 } from '../src/sale/statutory';
@@ -106,6 +109,18 @@ eq('legacy payload: as before (no new fields)', ['rate', 'vat_exempt', 'booklet_
 eq('Senior payload: no expiry', legacyPayload.id_expiry_date, null);
 eq('NAAC payload: expiry sent', statutoryPayload(card('NAAC'), cfg.rules.NAAC).id_expiry_date, '2099-12-31');
 check('NAAC payload: no Solo Parent fields', !('children' in statutoryPayload(card('NAAC'), cfg.rules.NAAC)));
+
+// Card holder's TIN (BIR plan §9 item 4): sent formatted when readable, omitted when blank / unreadable (never blocks).
+eq('TIN 9 digits → formatted', statutoryPayload(card('SENIOR', { tin: '123456789' }), cfg.rules.SENIOR).tin, '123-456-789');
+eq('TIN 12 digits with spaces → formatted', statutoryPayload(card('PWD', { tin: '123 456 789 000' }), cfg.rules.PWD).tin, '123-456-789-000');
+eq('TIN 14 digits dashed → formatted', statutoryPayload(card('MEDAL_OF_VALOR', { tin: '123-456-789-00000' }), cfg.rules.MEDAL_OF_VALOR).tin, '123-456-789-00000');
+check('TIN blank → omitted', !('tin' in statutoryPayload(card('NAAC', { tin: '   ' }), cfg.rules.NAAC)));
+check('TIN unreadable (10 digits) → omitted', !('tin' in statutoryPayload(card('SOLO_PARENT', { tin: '1234567890' }), cfg.rules.SOLO_PARENT)));
+check('TIN unreadable (letters) → omitted', !('tin' in statutoryPayload(card('SENIOR', { tin: 'ABC-123' }), null)));
+eq('TIN unreadable → warning shown', statutoryTinWarning({ tin: '12345' }), TIN_FORMAT_MESSAGE);
+eq('TIN readable / blank → no warning', [statutoryTinWarning({ tin: '123456789' }), statutoryTinWarning({ tin: '' })], [null, null]);
+eq('TIN unreadable never blocks the card', statutoryProblem(card('SENIOR', { tin: 'not a tin' }), SALE_DAY), null);
+eq('draftFromClient never pre-fills the TIN', draftFromClient({ id: 1, first_name: 'Ana', last_name: 'Cruz', statutory_type: 'SENIOR', statutory_id_number: 'X1' } as unknown as PosClient, { ...EMPTY_STATUTORY, tin: '123456789' }).tin, '');
 
 // A client's card on record.
 const client = (type: StatutoryType, expiry: string | null): PosClient => ({ id: 1, first_name: 'Ana', last_name: 'Cruz', statutory_type: type, statutory_id_number: 'X1', statutory_id_issuer: null, id_expiry_date: expiry }) as unknown as PosClient;

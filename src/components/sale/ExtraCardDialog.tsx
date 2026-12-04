@@ -19,6 +19,7 @@ import {
   type StatutoryType,
 } from '../../sale/statutory';
 import { EMPTY_CHILD, SoloParentFields } from './SoloParentFields';
+import { CardTinField } from './CardTinField';
 import { ErrorText, HintText, Segmented, Sheet } from './ui';
 
 const cleanDate = (t: string) => t.replace(/[^0-9-]/g, '').slice(0, 10);
@@ -156,6 +157,10 @@ export function ExtraCardDialog({
         ) : (
           <View style={styles.cell} />
         )}
+      </View>
+      <View style={styles.row}>
+        <CardTinField value={draft.tin ?? ''} onChange={(t) => patch({ tin: t })} style={styles.cell} />
+        <View style={styles.cell} />
       </View>
       {draft.type === 'SOLO_PARENT' ? (
         <SoloParentFields

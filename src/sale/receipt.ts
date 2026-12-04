@@ -178,6 +178,8 @@ export function buildReceipt(
     type: c.type,
     idNumber: c.id_number,
     holderName: [c.first_name, c.middle_name, c.last_name].filter(Boolean).join(' '),
+    // BIR plan §9 item 4: the holder's TIN as sent (card 0's also fills customer_block.tin when there's no buyer company).
+    holderTin: c.tin ?? null,
     ...(c.type === 'SOLO_PARENT' ? { bookletNumber: c.booklet_number ?? null, children: (c.children ?? []).map((ch) => ({ name: ch.name })) } : {}),
   });
   const methods = new Map([...(bootstrap?.payment_methods ?? []), ...(catalog?.payment_methods ?? []), ...(snap?.paymentMethods ?? [])].map((m) => [m.id, m]));
@@ -407,6 +409,7 @@ export function receiptTextLines(r: ReceiptData, widthChars?: number): string[] 
       push('', card.customer_type_label);
       writeOn(card.id_label, card.id_number);
       writeOn('Name', card.holder_name);
+      if (card.tin) writeOn('TIN', card.tin);
       if (card.solo_parent) {
         writeOn('SP Booklet No', card.solo_parent.booklet_number);
         card.solo_parent.children.forEach((child) => writeOn('Child', child));
