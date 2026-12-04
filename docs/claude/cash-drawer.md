@@ -23,7 +23,9 @@ Core rules: ../../CLAUDE.md (read first). Paths are relative to the repo root (g
   signed `DRAWER_OPEN` / `DRAWER_MOVEMENT` / `DRAWER_CLOSE` op (contract "Cash drawer") in ONE transaction, under
   `counterLock` like `recordSale`, so they go out in order with the sales. A session's client_uuid = its DRAWER_OPEN
   op's. `applyResults` stores each op's result on its row (`sync_status` / `close_sync_status`). One OPEN session per
-  device (partial unique index); sessions and movements are never deleted (not even by `clearEnrollment`).
+  device (partial unique index); sessions and movements are never deleted (not even by `clearEnrollment`). Each op is
+  also a `DRAWER_*` device-journal entry in the same transaction, and `recordLocalRefund` journals a REFUND entry +
+  stores the return number (`docs/claude/bir-readings.md`); the X / Z show the sessions overlapping the day.
 - **Expected cash** (`drawerTally` in `cashDrawer.ts` — used by the screen AND for `device_expected_cash`, computed
   at `closed_at` under `counterLock`): opening float + Σ CASH payment amounts of this device's sales with `sold_at` in
   [opened_at, closed_at/now) that aren't voided (a REJECTED void still counts; a REJECTED sale doesn't) − cash paid

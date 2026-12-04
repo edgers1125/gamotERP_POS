@@ -4,6 +4,7 @@ import * as Crypto from 'expo-crypto';
 
 import { canonicalJson } from '@pos-api/contract';
 import type { PosAttendancePunchPayload, SyncOp } from '@pos-api/contract';
+import type { PosReadingPayload } from '../bir/readingContract';
 import type { Jose } from '../contracts';
 import { base64ToBase64Url, base64UrlFromString } from './base64url';
 import { deviceKey } from './deviceKey';
@@ -45,7 +46,7 @@ export const jose: Jose = {
     return compactJws(header, JSON.stringify(claims));
   },
 
-  async signOpPayload(payload: SyncOp['payload']) {
+  async signOpPayload(payload: SyncOp['payload'] | PosReadingPayload) {
     const kid = await deviceKey.thumbprint();
     return compactJws({ alg: 'ES256', typ: 'pos-op+jws', kid }, canonicalJson(payload));
   },

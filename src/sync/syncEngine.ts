@@ -24,6 +24,9 @@
 //   bootstrap, compared against the stored `bootstrap_version`, doctors → the Rx step's doctors list, src/sale/doctors.ts —
 //   opt-in: the hello always sends `versions.doctors`). When it drops, today's polling resumes as the fallback (first heartbeat ~60 s after the drop).
 //   Outbox pushing (POST /pos/sync) is the same either way.
+// * BIR reading ops (X / Z / reprints — docs/claude/bir-readings.md): their own queue, POST /pos/readings after the
+//   outbox (`pushReadings`); a reading waits until every earlier outbox op is final; an old server (404/405/501) keeps
+//   them PENDING and is retried hourly; nothing there ever fails the cycle or blocks sale sync / selling.
 import NetInfo, { type NetInfoState } from '@react-native-community/netinfo';
 import { AppState, type AppStateStatus, type NativeEventSubscription } from 'react-native';
 import { create } from 'zustand';
@@ -61,6 +64,8 @@ import {
   UNKNOWN_MIN_VERSION,
 } from '../db/policy';
 import { license } from '../license/license';
+import type { PosReadingResult } from '../bir/readingContract';
+import { checkClockChange } from '../bir/clockWatch';
 import { realtime, type RealtimeConnection } from './realtime';
 
 // ---- realtime notice listeners (for modules this file can't import without a cycle, e.g. brand theming) --------------
@@ -100,6 +105,7 @@ const INITIAL_STATUS: SyncStatus = {
   license: null,
   live: false,
   realtime: 'off',
+  readings: { pending: 0, waiting: 0, rejected: 0, lastError: null, serverNotReady: false, nextTryAt: null },
 };
 
 /** Zustand hook: `useSyncStatus()` / `useSyncStatus((s) => s.online)`; `useSyncStatus.getState()` outside React. */
@@ -219,6 +225,7 @@ async function refreshStatus(): Promise<void> {
     const blockedReason = await localStore.sellingBlockedReason();
     const lic = await localStore.licenseStatus();
     const offline = await localStore.offlineWarning();
+    const readingQueue = await localStore.readingQueueStatus();
     // Real-time `status` frame when the outbox count changed (the client dedupes + throttles to 1/s).
     realtime.reportPending(pending.count, pending.oldestAt);
     setStatus({
@@ -232,6 +239,11 @@ async function refreshStatus(): Promise<void> {
       subscriptionLocked: lic.evaluation.code === 'LOCKED',
       licenseWarning: lic.evaluation.code === 'VALID' ? licenseWarningMessage(lic.evaluation.warn, lic.evaluation.validUntilMs) : null,
       offlineWarning: offline,
+      readings: {
+        ...readingQueue,
+        serverNotReady: readingsNotReady,
+        nextTryAt: readingsRetryAt > Date.now() ? new Date(readingsRetryAt).toISOString() : null,
+      },
       license: {
         code: lic.evaluation.code,
         state: lic.evaluation.state,
@@ -343,6 +355,74 @@ async function pushOutbox(): Promise<boolean> {
     await applyServerFacts(res.server_counters, res.catalog_version);
     // Stop early if the server skipped some (retry next cycle) or this was the last (partial) batch.
     if (unanswered.length || ops.length < limit) break;
+  }
+  return contacted;
+}
+
+// ---- BIR reading ops (POST /pos/readings — docs/claude/bir-readings.md "Reading sync contract (v1)") -----------------
+// Their own queue (localStore.readings), sent after the outbox: a reading goes only once every SALE / VOID / DRAWER op
+// created before it is final (localStore.sendableReadingOps). NEVER fails the cycle, never touches the outbox or selling:
+//   404 / 405 / 501 (server not built yet) → kept PENDING, retried at most hourly, never REJECTED;
+//   400 on one op → that op REJECTED locally (kept, shown on Check-in); 400 on a batch → resent one at a time;
+//   5xx / network / anything else → its own backoff (5 s … 5 min).
+const READINGS_NOT_READY_RETRY_MS = 60 * 60_000;
+const READINGS_NOT_READY_STATUSES = [404, 405, 501];
+let readingsRetryAt = 0;
+let readingsFailures = 0;
+let readingsNotReady = false;
+let readingsIsolate = false;
+
+async function pushReadings(): Promise<boolean> {
+  if (Date.now() < readingsRetryAt) return false;
+  let contacted = false;
+  for (let batches = 0; batches < MAX_BATCHES_PER_CYCLE; batches++) {
+    const ops = await localStore.sendableReadingOps(readingsIsolate ? 1 : BATCH_SIZE);
+    if (!ops.length) {
+      readingsIsolate = false;
+      return contacted;
+    }
+    const uuids = ops.map((o) => o.client_uuid);
+    let results: PosReadingResult[];
+    try {
+      results = (await api.readings(ops)).results ?? [];
+    } catch (e) {
+      const err = asApiError(e);
+      if (err && READINGS_NOT_READY_STATUSES.includes(err.status)) {
+        readingsNotReady = true;
+        readingsRetryAt = Date.now() + READINGS_NOT_READY_RETRY_MS;
+        await localStore.markReadingAttempt(uuids, 'The server does not take readings yet — kept here, retried hourly.').catch(() => undefined);
+        return true;
+      }
+      if (err?.status === 400 && ops.length === 1) {
+        await localStore.applyReadingResults([
+          { client_uuid: ops[0]!.client_uuid, status: 'REJECTED', id: null, exceptions: [], error: `Refused by the server: ${err.message}` },
+        ]);
+        readingsIsolate = false;
+        contacted = true;
+        continue;
+      }
+      if (err?.status === 400) {
+        readingsIsolate = true;
+        contacted = true;
+        continue;
+      }
+      readingsFailures++;
+      readingsRetryAt = Date.now() + Math.min(BACKOFF_MAX_MS, BACKOFF_BASE_MS * 2 ** Math.min(readingsFailures - 1, 10));
+      await localStore.markReadingAttempt(uuids, err ? `${err.status}: ${err.message}` : messageOf(e)).catch(() => undefined);
+      return contacted;
+    }
+    contacted = true;
+    readingsNotReady = false;
+    readingsFailures = 0;
+    readingsIsolate = false;
+    await localStore.applyReadingResults(results);
+    const answered = new Set(results.map((r) => r.client_uuid));
+    const unanswered = uuids.filter((u) => !answered.has(u));
+    if (unanswered.length) {
+      await localStore.markReadingAttempt(unanswered, 'No result from the server for this reading');
+      break;
+    }
+    if (ops.length < BATCH_SIZE) break;
   }
   return contacted;
 }
@@ -598,6 +678,8 @@ realtime.configure({
 async function runCycle(): Promise<boolean> {
   try {
     await localStore.init();
+    // Clock watch (device journal §B8): a set clock / time-zone change becomes a CLOCK_CHANGE entry. Never throws.
+    await checkClockChange();
     const enrollment = await localStore.getEnrollment();
     const flags = await localStore.getFlags();
     idle = !enrollment || flags.revoked;
@@ -615,6 +697,7 @@ async function runCycle(): Promise<boolean> {
     let contacted = false;
     const check = forceCheck;
     forceCheck = false;
+    if (check) readingsRetryAt = 0; // manual "Sync now" also retries the reading ops at once
     // Heartbeat FIRST on (re)connect: it reports this app's version, which the server's 426 check reads — an updated
     // app must be recorded before its first sync, or that sync is refused as 'update required'. While the real-time
     // socket is live its hello already did that (and its notices replace the polling), so no heartbeat then — except
@@ -625,6 +708,8 @@ async function runCycle(): Promise<boolean> {
     }
     const afterHeartbeat = await localStore.getFlags();
     if (!afterHeartbeat.updateRequired) contacted = (await pushOutbox()) || contacted;
+    // BIR reading ops (X / Z / reprints): after the outbox, own queue + own error handling — never fails the cycle.
+    if (!afterHeartbeat.updateRequired) contacted = (await pushReadings().catch(() => false)) || contacted;
     // Attendance punches (src/attendance/attendanceKiosk.ts): their own queue + multipart upload, oldest first.
     if (!afterHeartbeat.updateRequired) contacted = (await pushPunches()) || contacted;
     const now = await localStore.getFlags();

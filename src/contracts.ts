@@ -42,6 +42,19 @@ import type {
   VoidPayload,
 } from '@pos-api/contract';
 
+import type { ClockChange, ClockSample } from './bir/clockChange';
+import type { JournalEntry, JournalKind } from './bir/journal';
+import type {
+  PosReadingOp,
+  PosReadingPayload,
+  PosReadingResult,
+  PosReadingsResponse,
+  PosReprintDocument,
+  PosReprintPayload,
+  PosXReadingPayload,
+  PosZReadingPayload,
+} from './bir/readingContract';
+import type { LateEntry, PreviousZ, ReadingBodyDraft, ZBodyDraft } from './bir/readings';
 import type { LicenseCode } from './license/lease';
 
 // ============================== P-A1: device key, JOSE, API client, enrollment ==============================
@@ -70,8 +83,9 @@ export interface DeviceKey {
 export interface Jose {
   /** DPoP proof JWT for one request (contract "AUTH"). */
   dpopProof(method: string, url: string, accessToken?: string): Promise<string>;
-  /** Compact JWS over canonicalJson(payload) (contract SyncOp.signature) — sale, void and cash-drawer ops alike. */
-  signOpPayload(payload: SyncOp['payload']): Promise<string>;
+  /** Compact JWS over canonicalJson(payload) (contract SyncOp.signature) — sale, void and cash-drawer ops alike, and
+   * the reading ops of POST /pos/readings (X / Z / REPRINT — docs/claude/bir-readings.md; same key and header). */
+  signOpPayload(payload: SyncOp['payload'] | PosReadingPayload): Promise<string>;
   /** The same compact JWS (header { alg: ES256, typ: pos-op+jws, kid }) over canonicalJson(punch) — an attendance punch
    * (contract "Attendance kiosk mode", POST /pos/attendance/punches field `signature`). */
   signPunchPayload(payload: PosAttendancePunchPayload): Promise<string>;
@@ -126,6 +140,9 @@ export interface PosApi {
   stock(skuIds: number[]): Promise<PosStockRow[]>;
   sales(date?: string): Promise<PosSaleRow[]>;
   sync(ops: SyncOp[]): Promise<SyncResponse>;
+  /** POST /pos/readings (device auth, no cashier) — X / Z / REPRINT ops, ≤ 50, oldest first. A separate endpoint from
+   * /pos/sync: an older server answers 404 and the sale outbox is never affected (docs/claude/bir-readings.md). */
+  readings(ops: PosReadingOp[]): Promise<PosReadingsResponse>;
   refund(input: PosRefundRequest): Promise<PosRefundResponse>;
   heartbeat(input: HeartbeatRequest): Promise<HeartbeatResponse>;
   // Customer display (device auth only, no cashier): config + base64 images. Logo/ad 404 = none.
@@ -225,6 +242,113 @@ export interface LocalStore {
   // A sale's receipt snapshot (sales.receipt_json — src/sale/receipt.ts ReceiptSnapshot), JSON text.
   getReceiptSnapshot(clientUuid: string): Promise<string | null>;
   saveReceiptSnapshot(clientUuid: string, json: string): Promise<void>;
+
+  // ---- BIR readings + device eJournal (docs/claude/bir-readings.md). recordSale / recordVoid / the drawer ops /
+  // recordLocalRefund journal their document in their own transaction; these are the rest.
+  /** Today (Manila, corrected clock), the business days a Z is still needed for, the last Z and the closed-through day. */
+  readingDays(): Promise<ReadingDays>;
+  /** Computes an X or Z for `businessDate` (default: X → today; Z → the oldest open day, else today) WITHOUT recording
+   * anything — the screen's preview. `problem` (Z only) = why it can't be printed now. */
+  previewReading(kind: ReadingKind, opts: ReadingOptions): Promise<ReadingPreview>;
+  /** Records an X / Z: journal entry + signed X_READING / Z_READING op in ONE transaction (a Z also stores which
+   * documents it reported), BEFORE it prints. Throws with the preview's `problem` for a Z that can't be made. Returns
+   * the lines to print (exactly the journaled `printed_text`). */
+  recordReading(kind: ReadingKind, opts: ReadingOptions): Promise<RecordedReading>;
+  /** Readings / reprints made here, newest first. */
+  listReadings(opts?: { type?: LocalReadingRow['type']; businessDate?: string; limit?: number }): Promise<LocalReadingRow[]>;
+  /** Journals a reprint + queues its REPRINT op. RECEIPT: `printedText` = the reprinted receipt's text (required). X /
+   * Z: omit it — the stored reading's text is reprinted under a "REPRINT #n" mark. print_no counts per document. */
+  recordReprint(input: {
+    document: PosReprintDocument;
+    refClientUuid: string;
+    printedText?: string | null;
+    userId: number | null;
+    widthChars: number;
+  }): Promise<{ payload: PosReprintPayload; lines: string[] }>;
+  /** How many times a document was reprinted here (the next reprint is this + 1). */
+  reprintCount(document: PosReprintDocument, refClientUuid: string): Promise<number>;
+  /** Walks the whole journal chain (page by page). */
+  verifyJournal(): Promise<JournalVerifyResult>;
+  /** Entry count + chain head. */
+  journalSummary(): Promise<{ count: number; head: { seq: number; hash: string } | null }>;
+  /** Journal entries, newest first (`beforeSeq` pages back). */
+  listJournal(opts?: { beforeSeq?: number; limit?: number; kind?: JournalKind }): Promise<JournalEntry[]>;
+  /** Clock watch (§B8): compares with the stored sample; a set clock / time-zone change → CLOCK_CHANGE journal entry. */
+  recordClockSample(sample: ClockSample): Promise<ClockChange | null>;
+  // reading op queue (POST /pos/readings — NOT the outbox)
+  /** PENDING reading ops that may be sent now (every outbox op created before them is final), oldest first. */
+  sendableReadingOps(limit: number): Promise<PosReadingOp[]>;
+  applyReadingResults(results: PosReadingResult[]): Promise<void>;
+  markReadingAttempt(clientUuids: string[], error: string | null): Promise<void>;
+  readingQueueStatus(): Promise<ReadingQueueStatus>;
+}
+
+// ---- BIR readings (src/bir/, docs/claude/bir-readings.md) ----
+export type ReadingKind = 'X' | 'Z';
+export interface ReadingOptions {
+  /** YYYY-MM-DD (Manila). Omitted: X → today; Z → the oldest open day, else today. */
+  businessDate?: string;
+  /** The signed-in cashier (required for a Z: never null for a Z made by hand). */
+  userId: number | null;
+  /** Printer width in characters (58 mm → 32, 80 mm → 48). */
+  widthChars: number;
+}
+export interface ReadingDays {
+  today: string;
+  /** Days after the last Z (≤ today) with unreported sales / refunds, oldest first — Z them in this order. */
+  openDays: string[];
+  /** The latest Z (device's own, or the server's bootstrap last_z when newer). */
+  lastZ: PreviousZ | null;
+  /** The last business day closed by a Z — selling is refused on it (and before). */
+  zClosedThrough: string | null;
+}
+export interface ReadingPreview {
+  kind: ReadingKind;
+  businessDate: string;
+  /** The body as it would be sent (no printed_text / journal yet); a Z draft has z_counter + grand totals. */
+  body: ReadingBodyDraft | ZBodyDraft;
+  lines: string[];
+  /** Z only: why it can't be printed now (null = it can). */
+  problem: string | null;
+  warnings: string[];
+  lateEntries: LateEntry[];
+  openDaysBefore: string[];
+}
+export interface RecordedReading {
+  client_uuid: string;
+  type: 'X_READING' | 'Z_READING';
+  payload: PosXReadingPayload | PosZReadingPayload;
+  lines: string[];
+  warnings: string[];
+}
+export interface LocalReadingRow {
+  client_uuid: string;
+  type: 'Z_READING' | 'X_READING' | 'REPRINT';
+  business_date: string | null;
+  z_counter: number | null;
+  document: PosReprintDocument | null;
+  ref_client_uuid: string | null;
+  print_no: number | null;
+  created_at: string;
+  printed_text: string;
+  status: 'PENDING' | 'DONE' | 'REJECTED';
+  result: PosReadingResult | null;
+  attempts: number;
+  last_error: string | null;
+}
+export interface JournalVerifyResult {
+  ok: boolean;
+  checked: number;
+  head: { seq: number; hash: string } | null;
+  problem: { seq: number; problem: string } | null;
+}
+export interface ReadingQueueStatus {
+  /** PENDING reading ops (incl. the waiting ones). */
+  pending: number;
+  /** Of those, waiting for earlier sales / voids / drawer ops to sync first. */
+  waiting: number;
+  rejected: number;
+  lastError: string | null;
 }
 
 export interface SyncStatus {
@@ -254,6 +378,9 @@ export interface SyncStatus {
   live: boolean;
   /** 'connected' | 'reconnecting' (wanted but down — polling meanwhile) | 'off' (not running — polling only). */
   realtime: 'connected' | 'reconnecting' | 'off';
+  /** BIR reading ops (POST /pos/readings — X / Z / reprints): the Check-in screen's counts. `serverNotReady` = the
+   * server answered 404 / 405 / 501 (not built yet): kept PENDING, retried hourly, never blocks anything. */
+  readings: ReadingQueueStatus & { serverNotReady: boolean; nextTryAt: string | null };
 }
 
 // src/sync/syncEngine.ts → `export const syncEngine: SyncEngine` and `export const useSyncStatus` (zustand hook)

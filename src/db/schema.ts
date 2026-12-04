@@ -19,6 +19,13 @@
 //   cash_drawer_sessions / cash_drawer_movements  (v3) the till's cash drawer: open (float) → cash in/out → blind close;
 //                       each write also enqueues its signed DRAWER_* outbox op (src/drawer/, CLAUDE.md "Cash drawer")
 //   local_refunds       (v3) refunds made on this device, so the drawer's expected cash can subtract the cash paid back
+//   journal             (v6) the device eJournal (src/bir/journal.ts): APPEND-ONLY (triggers refuse UPDATE / DELETE), one row
+//                       per document issued + clock changes, hash-chained. Starts EMPTY on an existing install (genesis
+//                       prev_hash = 64 zeros). Journal ≠ outbox: syncing never touches an entry.
+//   readings            (v6) X / Z readings + reprints made here AND their signed ops for POST /pos/readings (NOT the outbox /
+//                       POST /pos/sync); one Z per business day per terminal, gapless z_counter
+//   z_reading_entries   (v6) which sale / refund each device Z reported, and as what (lib/bir-readings.ts roles)
+//   local_refunds.return_number / device_id  (v6) the refund's printed return number + the device that made it
 //   attendance_punches / attendance_cache  (v4) attendance kiosk mode: the signed punch queue (+ photo files on disk)
 //                       and the kiosk's cached config / employee list (src/attendance/, CLAUDE.md "Attendance kiosk mode")
 //   attendance_punches  (v5) rebuilt: every punch kind (break / transport) + status DISCARDED (an online attempt the
@@ -302,6 +309,68 @@ export const MIGRATIONS: Migration[] = [
       // photo files go with the next pruneFrames, which keeps only PENDING / REJECTED photos).
       `UPDATE attendance_punches SET status = 'DISCARDED'
         WHERE status = 'REJECTED' AND online = 1 AND result_json LIKE '%"code":"LIVENESS_FAILED"%'`,
+    ],
+  },
+  {
+    // BIR Phase 6 on the tablet (docs/claude/bir-readings.md; GamotERP docs/plans/pos-offline-unlimited.md §B / §C).
+    version: 6,
+    name: 'bir_journal_readings',
+    statements: [
+      `CREATE TABLE journal (
+         seq             INTEGER PRIMARY KEY NOT NULL,
+         kind            TEXT NOT NULL CHECK (kind IN ('SALE', 'VOID', 'REFUND', 'DRAWER_OPEN', 'DRAWER_MOVEMENT', 'DRAWER_CLOSE',
+                                                       'X_READING', 'Z_READING', 'REPRINT', 'CLOCK_CHANGE')),
+         created_at      TEXT NOT NULL,
+         ref_client_uuid TEXT,
+         body_json       TEXT NOT NULL,
+         printed_text    TEXT,
+         prev_hash       TEXT NOT NULL,
+         hash            TEXT NOT NULL UNIQUE
+       )`,
+      'CREATE INDEX journal_ref ON journal (ref_client_uuid)',
+      `CREATE TRIGGER journal_no_update BEFORE UPDATE ON journal
+       BEGIN SELECT RAISE(ABORT, 'The journal is append-only'); END`,
+      `CREATE TRIGGER journal_no_delete BEFORE DELETE ON journal
+       BEGIN SELECT RAISE(ABORT, 'The journal is append-only'); END`,
+      // One row per X / Z / reprint made here = its signed op for POST /pos/readings. outbox_high_id = MAX(outbox.id) when
+      // it was made: it is sent only once no outbox op with id <= that is still PENDING (the server has every sale it names).
+      `CREATE TABLE readings (
+         client_uuid      TEXT PRIMARY KEY NOT NULL,
+         type             TEXT NOT NULL CHECK (type IN ('Z_READING', 'X_READING', 'REPRINT')),
+         pos_terminal_id  INTEGER NOT NULL,
+         device_id        INTEGER NOT NULL,
+         business_date    TEXT,
+         z_counter        INTEGER,
+         new_grand_total  TEXT,
+         document         TEXT CHECK (document IS NULL OR document IN ('RECEIPT', 'X_READING', 'Z_READING')),
+         ref_client_uuid  TEXT,
+         print_no         INTEGER,
+         journal_seq      INTEGER NOT NULL,
+         outbox_high_id   INTEGER NOT NULL,
+         created_at       TEXT NOT NULL,
+         payload_json     TEXT NOT NULL,
+         signature        TEXT NOT NULL,
+         status           TEXT NOT NULL DEFAULT 'PENDING' CHECK (status IN ('PENDING', 'DONE', 'REJECTED')),
+         attempts         INTEGER NOT NULL DEFAULT 0,
+         last_error       TEXT,
+         last_attempt_at  TEXT,
+         result_json      TEXT,
+         done_at          TEXT
+       )`,
+      'CREATE INDEX readings_status_created ON readings (status, created_at)',
+      `CREATE UNIQUE INDEX readings_one_z_per_day ON readings (pos_terminal_id, business_date) WHERE type = 'Z_READING'`,
+      `CREATE UNIQUE INDEX readings_z_counter ON readings (pos_terminal_id, z_counter) WHERE type = 'Z_READING'`,
+      `CREATE UNIQUE INDEX readings_reprint_no ON readings (document, ref_client_uuid, print_no) WHERE type = 'REPRINT'`,
+      `CREATE TABLE z_reading_entries (
+         z_client_uuid   TEXT NOT NULL REFERENCES readings (client_uuid),
+         ref_client_uuid TEXT NOT NULL,
+         role            TEXT NOT NULL CHECK (role IN ('SALE', 'VOIDED_SALE', 'REFUND', 'LATE_VOID', 'OPENING', 'OPENING_VOIDED')),
+         sale_date       TEXT NOT NULL,
+         PRIMARY KEY (z_client_uuid, ref_client_uuid, role)
+       )`,
+      'CREATE INDEX z_reading_entries_ref ON z_reading_entries (ref_client_uuid, role)',
+      'ALTER TABLE local_refunds ADD COLUMN return_number TEXT',
+      'ALTER TABLE local_refunds ADD COLUMN device_id INTEGER',
     ],
   },
 ];

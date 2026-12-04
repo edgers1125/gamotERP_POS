@@ -147,6 +147,7 @@ export function RefundScreen({ route, navigation }: Props) {
             saleClientUuid: a.saleClientUuid,
             invoiceNumber: 'invoice_number' in a.sale ? a.sale.invoice_number : a.label || null,
             refundedAt: new Date().toISOString(),
+            returnSeq: a.returnSeq,
           })
           .catch(() => undefined);
       }

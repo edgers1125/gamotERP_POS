@@ -5,8 +5,9 @@
 // sales), voids of today's sales, X/Z readings, reprints, journal export and settings never go through blockReason.
 import type { PosTerminalInfo } from '@pos-api/contract';
 
-import { BUSINESS_TIME_ZONE } from '@shared/business-day';
+import { BUSINESS_TIME_ZONE, businessDate } from '@shared/business-day';
 
+import { zClosedReason } from '../bir/readings';
 import { appVersionName } from '../config/runtime';
 import type { LicenseCode } from '../license/lease';
 
@@ -41,8 +42,14 @@ export interface BlockInputs {
   license?: LicenseCode | null;
   /** Android "Automatic date & time" is on (src/device/autoTime.ts). `false` blocks selling; absent = not checked. */
   autoTimeOn?: boolean;
+  /** The last Manila business day closed by a Z-reading of this terminal (device's own or bootstrap last_z); selling is
+   * refused on it and before (docs/claude/bir-readings.md "Rules"). null / absent = none. */
+  zClosedThrough?: string | null;
   now?: Date;
 }
+
+// ---- a Z-reading closes the business day (docs/claude/bir-readings.md "Rules"): the rule lives in the pure src/bir/readings.ts
+export { zClosedReason };
 
 export const REVOKED_MESSAGE =
   'This device has been revoked. Selling is disabled — ask your administrator to enroll a new device.';
@@ -182,11 +189,15 @@ export function attendanceBlockReason(input: Pick<BlockInputs, 'revoked' | 'upda
   return null;
 }
 
-/** Why selling is blocked right now, or null. Order: revoked, paused (inactive), app update, automatic time off, subscription locked / license, offline limits. */
+/** Why selling is blocked right now, or null. Order: revoked, paused (inactive), app update, automatic time off, subscription locked / license, Z-closed business day, offline limits. */
 export function blockReason(input: BlockInputs): string | null {
   if (input.revoked) return REVOKED_MESSAGE;
   if (input.inactive) return INACTIVE_MESSAGE;
   if (input.updateRequired) return updateRequiredMessage(input.updateRequired);
   if (input.autoTimeOn === false) return AUTO_TIME_OFF_MESSAGE;
-  return licenseBlockReason(input.license) ?? offlineLimitReason(input);
+  return (
+    licenseBlockReason(input.license) ??
+    zClosedReason(input.zClosedThrough, businessDate(input.now ?? new Date())) ??
+    offlineLimitReason(input)
+  );
 }

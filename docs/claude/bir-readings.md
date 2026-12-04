@@ -13,7 +13,65 @@ receipt carries one.
 
 | File | Owns |
 |---|---|
-| _(filled in by the build)_ | |
+| `src/bir/journal.ts` | PURE: journal kinds, `GENESIS_HASH`, `sha256Hex`, `nextJournalEntry`, `journalEntryHash`, `verifyJournalRun` / `verifyJournalChain` |
+| `src/bir/readings.ts` | PURE: `saleFiguresOf` (one sale's figures from its payload via the shared pricing), `computeReading` (THE device reading — mirrors backend `lib/bir-readings.ts computeReading`), `readingBodyDraft` / `zBodyDraft` / `figuresPayload`, `zReadingProblem`, `openReadingDays`, `resolvePreviousZ`, `zClosedReason` (selling after a Z; re-exported by `src/db/policy.ts`), drawer helpers |
+| `src/bir/readingText.ts` | PURE: `readingTextLines` (the printed X / Z = the journaled `printed_text`), `reprintTextLines` |
+| `src/bir/readingContract.ts` | The v1 contract types below (`PosReadingOp`, payloads, results) + `lastZOf` (lenient bootstrap `terminal.bir.last_z`). Delete once W1 puts them in `@pos-api/contract` |
+| `src/bir/clockChange.ts` / `clockWatch.ts` | §B8: pure set-clock / time-zone detection (wall vs monotonic, 5 min) / the runtime check the sync engine calls each cycle |
+| `src/db/schema.ts` v6 | tables `journal` (append-only: UPDATE / DELETE triggers), `readings` (X / Z / reprints = their signed op queue), `z_reading_entries`; `local_refunds.return_number` / `device_id` |
+| `src/db/localStore.ts` | `appendJournal` (inside the caller's transaction) + journaling in `recordSale` / `recordVoid` / drawer ops / `recordLocalRefund`; readings API (see "Screen API"); `readZState` (previous Z, closed-through day); reading op queue |
+| `src/sync/syncEngine.ts` | `pushReadings` (POST /pos/readings after the outbox), `SyncStatus.readings`, `checkClockChange` per cycle |
+| `src/api/client.ts` | `api.readings(ops)` |
+| `scripts/readings-selftest.ts` | sha256 vs Node, chain + tamper, sale figures, roles / identities / late / open days, GROSS chain + gapless counter, first-Z opening, server last_z, Z rules, text width, clock |
+
+## Rules
+
+- **Journal ≠ outbox.** Every sale / void / drawer op / refund (when recorded locally) / X / Z / reprint / clock change
+  is ONE `journal` row written in the SAME transaction as the record (a failed append fails the sale). Syncing never
+  touches it; there is no update / delete path (SQL triggers refuse both). `prev_hash` → `hash` = sha256 hex over
+  `canonicalJson` of the entry without `hash`. An install that predates v6 starts the chain EMPTY (genesis prev_hash
+  64 zeros) — earlier sales are not back-filled. Sale / void / drawer entries carry `printed_text: null` (v1: the receipt
+  is reproducible from payload + snapshot); X / Z / reprint entries carry the exact printed text.
+- **Reading figures** come from the stored payloads through the shared pricing code (as the receipt) — never re-priced
+  from the catalog. Sales the server REJECTED are left out; a REJECTED void leaves the sale unvoided. A refund of a sale
+  rung up on another device has no figures on the tablet → counted, with a warning (the server will flag
+  READING_MISMATCH).
+- **Z:** one per business day per terminal (unique index), gapless counter, GROSS grand total never decreasing.
+  Previous Z = the device's own latest, or bootstrap `terminal.bir.last_z` when its counter is higher (then every document
+  of a day up to that Z's date counts as reported by the server). No previous Z anywhere → FIRST Z: everything before the
+  day folds into the opening grand total (roles OPENING / OPENING_VOIDED stay on the device, never sent) — so the first
+  Z's `previous_grand_total` is that opening gross (0.00 on a new device), exactly as the server's first Z.
+  Z of a day ≤ the last Z's day → refused; a day with unreported sales before it (`open_days_before`) → Z the older day
+  first. A Z needs a signed-in cashier.
+- **Selling after a Z (decision to confirm with the owner):** a business day closed by a Z takes no more sales on the
+  tablet (`zClosedReason`, in `blockReason` and re-checked in `recordSale` on the stamped `sold_at`) — after today's Z the
+  till sells again on the next Manila business day. Voids are not refused (rule 6): a void after its day's Z is a
+  LATE_VOID on the next Z.
+- **Sync:** reading ops live in `readings` (status PENDING / DONE / REJECTED, never deleted) and go to POST /pos/readings,
+  never /pos/sync, only once every outbox op created before them (`outbox_high_id`) is final. 404/405/501 → kept PENDING,
+  retried hourly (manual Sync now retries at once); 400 on one op → REJECTED (kept); 5xx / network → own backoff. Never
+  fails the sync cycle, never blocks sale sync or selling. A response with results for only the first N ops → the rest
+  stay PENDING and are resent. Each result is stored as sent (`readings.result_json`: `id` — for SERVER_Z_EXISTS the
+  server's existing Z id; RECORDED with `id` null when flagged — plus `exceptions`); the printed device Z never changes.
+- **Drawer on a reading:** `cash_sales` = the drawer tally's cash sales NET of cash refunds paid back here, so
+  `expected_cash = opening_float + cash_sales + cash_in − cash_out` holds on every row.
+
+## Screen API (for the Readings screen / Check-in — no screens built yet)
+
+- `localStore.readingDays()` → `{ today, openDays, lastZ, zClosedThrough }` — "Z needed for" list (oldest first), last Z.
+- `localStore.previewReading('X' | 'Z', { businessDate?, userId, widthChars })` → `{ body, lines, problem, warnings,
+  lateEntries, openDaysBefore }` — show `lines` (monospace), disable "Print Z" while `problem` is set (show it), list
+  `warnings`.
+- `localStore.recordReading(kind, same opts)` → `{ client_uuid, payload, lines, warnings }` — journal + op saved BEFORE
+  printing; then `printer.printText(lines)`. Throws the `problem` text.
+- `localStore.listReadings({ type?, businessDate?, limit? })` → past X / Z / reprints (`printed_text`, `status`, `result`).
+- `localStore.recordReprint({ document: 'X_READING' | 'Z_READING' | 'RECEIPT', refClientUuid, printedText?, userId,
+  widthChars })` → `{ payload, lines }` — X / Z: omit `printedText` (stored text under "REPRINT #n"); RECEIPT: pass the
+  reprinted receipt's text lines joined with "\n" (Receipt screen, when the other build wires it). `reprintCount(...)`.
+- `localStore.verifyJournal()` → `{ ok, checked, head, problem }` ("Verify journal" button); `journalSummary()`,
+  `listJournal({ beforeSeq?, limit?, kind? })` for a journal viewer.
+- Check-in screen: `useSyncStatus((s) => s.readings)` → `{ pending, waiting, rejected, lastError, serverNotReady,
+  nextTryAt }` — e.g. "Readings: 2 waiting to send (server not ready — next try 14:05)".
 
 ## Reading sync contract (v1, 2026-12-05) — for the server builder (W1)
 
@@ -122,8 +180,15 @@ interface PosReadingResult {
 
 ### Server behaviour the tablet relies on (for W1)
 
+As built (server branch `feature/bir-w1-server-readings`, 2026-12-05 — no field changes): a response after a transient
+failure carries results only for the ops handled so far — ops without a result stay PENDING and are resent.
+SERVER_Z_EXISTS → the server Z stays (insert-only), result `id` = that Z's id, the device Z kept verbatim in a
+device-readings table + flagged. Z_COUNTER_GAP / GRAND_TOTAL_CHAIN with a higher counter and later date → still stored as
+the record; counter / date going backwards → kept + flagged, `id` null. X readings are journaled + logged, not compared.
+Auto-Z for a terminal that has sent a device Z waits 24 h (fixed rule).
+
 - Idempotent by `(device, client_uuid)`: a resend returns DUPLICATE with the same `id`.
-- **Z:** stored in `bir_z_readings` with `source = DEVICE` (new column) and the device's figures as sent; entries mapped
+- **Z:** stored in `bir_z_readings` with `source = TABLET` (new column; values WEB / SERVER_AUTO / TABLET) and the device's figures as sent; entries mapped
   client_uuid → batch into `bir_z_reading_entries`. The server re-computes the day from its own data; any difference →
   `READING_MISMATCH` (recorded anyway). Counter not previous + 1 → `Z_COUNTER_GAP`; previous_grand_total ≠ the server's
   last new_grand_total → `GRAND_TOTAL_CHAIN`; a server (auto) Z already stored for that terminal + date →

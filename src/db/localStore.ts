@@ -34,7 +34,48 @@ import type {
 import { businessDate } from '@shared/business-day';
 import { formatInvoiceNumber } from '@shared/invoice-number';
 
-import type { EnrollmentState, LocalSale, LocalStore } from '../contracts';
+import { clockChangeOf, clockSampleNeedsSave, type ClockSample } from '../bir/clockChange';
+import { JOURNAL_KINDS, nextJournalEntry, verifyJournalRun, type JournalEntry, type JournalKind, type JournalVerifyState } from '../bir/journal';
+import {
+  lastZOf,
+  type PosReadingOp,
+  type PosReadingResult,
+  type PosReprintDocument,
+  type PosReprintPayload,
+  type PosXReadingPayload,
+  type PosZReadingPayload,
+} from '../bir/readingContract';
+import {
+  computeReading,
+  drawerOverlapsDay,
+  drawerTallyUntil,
+  openReadingDays,
+  readingBodyDraft,
+  resolvePreviousZ,
+  saleFiguresOf,
+  zBodyDraft,
+  zReadingProblem,
+  type ComputedReading,
+  type ItemFlags,
+  type PreviousZ,
+  type ReadingBodyDraft,
+  type ReadingDrawerInput,
+  type ReadingInput,
+  type ReadingRefund,
+  type ReadingSale,
+  type LocalEntryRole,
+  type ZBodyDraft,
+} from '../bir/readings';
+import { readingTextLines, reprintTextLines } from '../bir/readingText';
+import type {
+  EnrollmentState,
+  LocalReadingRow,
+  LocalSale,
+  LocalStore,
+  ReadingKind,
+  ReadingOptions,
+  ReadingPreview,
+} from '../contracts';
 import { autoTime } from '../device/autoTime';
 import { stampClock } from '../device/clockStamp';
 import { jose } from '../device/jose';
@@ -68,6 +109,7 @@ import {
   platformInactive,
   setPlatformInactive,
   UNKNOWN_MIN_VERSION,
+  zClosedReason,
   type InactiveInfo,
 } from './policy';
 
@@ -95,6 +137,8 @@ const META_LAST_CHECK_IN = 'last_check_in_at';
 // Paused by the administrator (403 COMPANY_INACTIVE / TERMINAL_INACTIVE / MODULE_NOT_INCLUDED — policy.ts): JSON
 // InactiveInfo; present = paused, survives a restart until a check-in succeeds.
 const META_INACTIVE = 'inactive';
+// Clock watch (§B8, src/bir/clockChange.ts): the reference sample (JSON ClockSample) a set clock is measured against.
+const META_CLOCK_SAMPLE = 'clock_sample';
 
 type SyncState = LocalSale['sync_status'];
 
@@ -398,6 +442,276 @@ async function insertOutboxOp(
   );
 }
 
+// ---- device journal + BIR readings (src/bir/, docs/claude/bir-readings.md) ------------------------------------------
+
+type TxLike = { execute: Conn['execute'] };
+
+/**
+ * Appends one entry to the journal INSIDE the caller's transaction (the connection is exclusive — dbLock — so the chain
+ * head can't move meanwhile). A failed append fails the caller's transaction as a whole: no document without its entry.
+ */
+async function appendJournal(
+  tx: TxLike,
+  e: { kind: JournalKind; createdAt: string; refClientUuid: string | null; body: unknown; printedText: string | null },
+): Promise<{ seq: number; hash: string }> {
+  const head = rows(await tx.execute('SELECT seq, hash FROM journal ORDER BY seq DESC LIMIT 1'))[0];
+  const bodyJson = canonicalJson(e.body);
+  const entry = nextJournalEntry(head ? { seq: num(head.seq), hash: str(head.hash) } : null, {
+    kind: e.kind,
+    created_at: e.createdAt,
+    ref_client_uuid: e.refClientUuid,
+    // Hashed exactly as it is read back (parsed from the stored canonical text).
+    body: JSON.parse(bodyJson) as unknown,
+    printed_text: e.printedText,
+  });
+  await tx.execute(
+    `INSERT INTO journal (seq, kind, created_at, ref_client_uuid, body_json, printed_text, prev_hash, hash)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    [entry.seq, entry.kind, entry.created_at, entry.ref_client_uuid, bodyJson, entry.printed_text, entry.prev_hash, entry.hash],
+  );
+  return { seq: entry.seq, hash: entry.hash };
+}
+
+function journalFromRow(r: Row): JournalEntry {
+  return {
+    seq: num(r.seq),
+    kind: str(r.kind) as JournalKind,
+    created_at: str(r.created_at),
+    ref_client_uuid: strOrNull(r.ref_client_uuid),
+    body: json<unknown>(r.body_json),
+    printed_text: strOrNull(r.printed_text),
+    prev_hash: str(r.prev_hash),
+    hash: str(r.hash),
+  };
+}
+
+function readingRowFrom(r: Row): LocalReadingRow {
+  const payload = json<{ printed_text?: string }>(r.payload_json);
+  return {
+    client_uuid: str(r.client_uuid),
+    type: str(r.type) as LocalReadingRow['type'],
+    business_date: strOrNull(r.business_date),
+    z_counter: r.z_counter === null || r.z_counter === undefined ? null : num(r.z_counter),
+    document: strOrNull(r.document) as PosReprintDocument | null,
+    ref_client_uuid: strOrNull(r.ref_client_uuid),
+    print_no: r.print_no === null || r.print_no === undefined ? null : num(r.print_no),
+    created_at: str(r.created_at),
+    printed_text: payload.printed_text ?? '',
+    status: str(r.status) as LocalReadingRow['status'],
+    result: jsonOrNull<PosReadingResult>(r.result_json),
+    attempts: num(r.attempts),
+    last_error: strOrNull(r.last_error),
+  };
+}
+
+function readingOpFromRow(r: Row): PosReadingOp {
+  return {
+    client_uuid: str(r.client_uuid),
+    type: str(r.type) as PosReadingOp['type'],
+    created_at: str(r.created_at),
+    payload: json<PosReadingOp['payload']>(r.payload_json),
+    signature: str(r.signature),
+  };
+}
+
+/** The device's own latest Z of the terminal. */
+async function readDeviceLastZ(conn: TxLike, terminalId: number): Promise<PreviousZ | null> {
+  const r = rows(
+    await conn.execute(
+      `SELECT z_counter, business_date, new_grand_total FROM readings
+        WHERE type = 'Z_READING' AND pos_terminal_id = ? ORDER BY z_counter DESC LIMIT 1`,
+      [terminalId],
+    ),
+  )[0];
+  return r ? { z_counter: num(r.z_counter), business_date: str(r.business_date), new_grand_total: str(r.new_grand_total) } : null;
+}
+
+/** Previous Z (device's own or bootstrap last_z when newer) and the last business day a Z closed (selling refused on it). */
+async function readZState(conn: Conn): Promise<{
+  terminal: PosTerminalInfo | null;
+  previousZ: PreviousZ | null;
+  serverReportedThrough: string | null;
+  zClosedThrough: string | null;
+}> {
+  const bootstrap = await readBootstrap(conn);
+  const terminal = bootstrap?.terminal ?? (await readEnrollment(conn))?.terminal ?? null;
+  if (!terminal) return { terminal: null, previousZ: null, serverReportedThrough: null, zClosedThrough: null };
+  const device = await readDeviceLastZ(conn, terminal.id);
+  const server = lastZOf(bootstrap);
+  const resolved = resolvePreviousZ(device, server);
+  const dates = [device?.business_date, server?.business_date].filter((d): d is string => !!d).sort();
+  return { terminal, ...resolved, zClosedThrough: dates[dates.length - 1] ?? null };
+}
+
+/** Item flags for pricing a stored sale: its receipt snapshot, else the cached catalog, else VATable / not eligible. */
+async function itemFlagsFor(conn: Conn, saleRows: Row[]): Promise<(receiptJson: unknown) => ItemFlags> {
+  const fromCatalog = new Map<number, { isVatable: boolean; scPwdEligible: boolean; soloParentEligible: boolean }>();
+  const wanted = new Set<number>();
+  for (const r of saleRows) {
+    const snap = jsonOrNull<{ lines?: { skuId: number }[] }>(r.receipt_json);
+    const have = new Set((snap?.lines ?? []).map((l) => l.skuId));
+    for (const l of json<SalePayload>(r.payload_json).lines ?? []) if (!have.has(l.sku_id)) wanted.add(l.sku_id);
+  }
+  const ids = [...wanted];
+  for (let i = 0; i < ids.length; i += 500) {
+    const chunk = ids.slice(i, i + 500);
+    const found = rows(await conn.execute(`SELECT sku_id, item_json FROM catalog_items WHERE sku_id IN (${chunk.map(() => '?').join(',')})`, chunk));
+    for (const f of found) {
+      const it = json<PosCatalogItem>(f.item_json);
+      fromCatalog.set(num(f.sku_id), { isVatable: it.is_vatable, scPwdEligible: it.sc_pwd_eligible, soloParentEligible: it.solo_parent_eligible === true });
+    }
+  }
+  return (receiptJson) => {
+    const snap = jsonOrNull<{ lines?: { skuId: number; isVatable: boolean; scPwdEligible: boolean; soloParentEligible?: boolean }[] }>(
+      receiptJson as Row[string],
+    );
+    const bySku = new Map((snap?.lines ?? []).map((l) => [l.skuId, l]));
+    return (skuId) => {
+      const s = bySku.get(skuId);
+      if (s) return { isVatable: s.isVatable, scPwdEligible: s.scPwdEligible, soloParentEligible: s.soloParentEligible === true };
+      return fromCatalog.get(skuId) ?? { isVatable: true, scPwdEligible: false, soloParentEligible: false };
+    };
+  };
+}
+
+/** Everything a reading of `day` needs, read from the DB (candidates only — the pure module applies the rules). */
+async function readReadingInput(conn: Conn, day: string, now: Date): Promise<{ input: ReadingInput; terminal: PosTerminalInfo; deviceId: number }> {
+  const enrollment = await readEnrollment(conn);
+  const z = await readZState(conn);
+  if (!enrollment || !z.terminal) throw new Error('This device is not enrolled.');
+  const terminal = z.terminal;
+  const saleRows = rows(
+    await conn.execute(
+      `SELECT * FROM (
+         SELECT s.client_uuid, s.invoice_number, s.sold_at, s.payload_json, s.receipt_json, s.voided_at, s.void_sync_status,
+                (SELECT e.role FROM z_reading_entries e
+                  WHERE e.ref_client_uuid = s.client_uuid AND e.role IN ('SALE', 'VOIDED_SALE', 'OPENING', 'OPENING_VOIDED') LIMIT 1) AS reported_as,
+                (SELECT COUNT(*) FROM z_reading_entries e
+                  WHERE e.ref_client_uuid = s.client_uuid AND e.role IN ('VOIDED_SALE', 'LATE_VOID', 'OPENING_VOIDED')) AS void_reported
+           FROM sales s
+          WHERE s.device_id = ? AND s.sync_status <> 'REJECTED'
+       ) WHERE reported_as IS NULL OR (voided_at IS NOT NULL AND void_reported = 0)`,
+      [enrollment.device_id],
+    ),
+  );
+  const refundRows = rows(
+    await conn.execute(
+      `SELECT r.client_uuid, r.return_number, r.refunded_at, s.payload_json, s.receipt_json
+         FROM local_refunds r LEFT JOIN sales s ON s.client_uuid = r.sale_client_uuid
+        WHERE (r.device_id IS NULL OR r.device_id = ?)
+          AND NOT EXISTS (SELECT 1 FROM z_reading_entries e WHERE e.ref_client_uuid = r.client_uuid)`,
+      [enrollment.device_id],
+    ),
+  );
+  const flagsOf = await itemFlagsFor(conn, [...saleRows, ...refundRows.filter((r) => r.payload_json !== null && r.payload_json !== undefined)]);
+  const sales: ReadingSale[] = saleRows.map((r) => ({
+    client_uuid: str(r.client_uuid),
+    invoice_number: str(r.invoice_number),
+    sold_at: str(r.sold_at),
+    voided_at: strOrNull(r.voided_at) !== null && strOrNull(r.void_sync_status) !== 'REJECTED' ? str(r.voided_at) : null,
+    reported_as: strOrNull(r.reported_as) as LocalEntryRole | null,
+    void_reported: num(r.void_reported) > 0,
+    figures: saleFiguresOf(json<SalePayload>(r.payload_json), flagsOf(r.receipt_json)),
+  }));
+  const refunds: ReadingRefund[] = refundRows.map((r) => ({
+    client_uuid: str(r.client_uuid),
+    return_number: strOrNull(r.return_number),
+    refunded_at: str(r.refunded_at),
+    reported: false,
+    sale:
+      r.payload_json === null || r.payload_json === undefined
+        ? null
+        : saleFiguresOf(json<SalePayload>(r.payload_json), flagsOf(r.receipt_json)),
+  }));
+  const drawers: ReadingDrawerInput[] = [];
+  const sessionRows = rows(await conn.execute('SELECT * FROM cash_drawer_sessions WHERE pos_terminal_id = ? ORDER BY opened_at', [terminal.id]));
+  for (const sr of sessionRows) {
+    const s = drawerSessionFromRow(sr);
+    if (!drawerOverlapsDay(s, day)) continue;
+    const t = await readDrawerTally(conn, s, drawerTallyUntil(s, day, now));
+    drawers.push({
+      session_client_uuid: s.client_uuid,
+      status: s.status,
+      opened_at: s.opened_at,
+      closed_at: s.closed_at,
+      opening_float: s.opening_float,
+      expected_cash: s.expected_cash,
+      counted_cash: s.counted_cash,
+      tally: { cashSales: t.cashSales + t.cashRefunds, cashIn: t.cashIn, cashOut: t.cashOut, expected: t.expected },
+    });
+  }
+  return {
+    input: { day, now, previousZ: z.previousZ, serverReportedThrough: z.serverReportedThrough, sales, refunds, drawers },
+    terminal,
+    deviceId: enrollment.device_id,
+  };
+}
+
+/** What the reading prints as its header (snapshot of the cached bootstrap). */
+function readingHeaderOf(bootstrap: PosBootstrap | null, terminal: PosTerminalInfo) {
+  const blank = (v: string | null | undefined) => (v && v.trim() !== '' ? v.trim() : null);
+  const tinBase = blank((bootstrap?.receipt as { tin_base?: string | null } | null | undefined)?.tin_base);
+  const branchCode = blank(terminal.branch.tin_branch_code);
+  return {
+    min: blank(terminal.bir?.min),
+    serial_number: blank(terminal.bir?.serial_number),
+    ptu_number: blank(terminal.bir?.ptu_number),
+    ptu_issued_at: blank(terminal.bir?.ptu_issued_at),
+    tin: tinBase || branchCode ? `${tinBase ?? '—'}-${branchCode ?? '—'}` : null,
+    business_name: blank(terminal.company.name),
+    branch_name: blank(terminal.branch.name),
+  };
+}
+
+interface BuiltReading {
+  kind: ReadingKind;
+  computed: ComputedReading;
+  draft: ReadingBodyDraft | ZBodyDraft;
+  lines: string[];
+  problem: string | null;
+  terminal: PosTerminalInfo;
+  deviceId: number;
+}
+
+/** Computes (never records) an X / Z of `opts.businessDate` (default: X → today, Z → the oldest open day / today). */
+async function buildReading(
+  conn: Conn,
+  kind: ReadingKind,
+  opts: ReadingOptions,
+  stamp: { at: Date; clock?: PosZReadingPayload['clock'] },
+): Promise<BuiltReading> {
+  const now = stamp.at;
+  const today = businessDate(now);
+  let day = opts.businessDate;
+  if (!day) {
+    if (kind === 'X') day = today;
+    else {
+      const first = await readReadingInput(conn, today, now);
+      day = openReadingDays(first.input, today)[0] ?? today;
+    }
+  }
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) throw new Error('Invalid business date.');
+  const { input, terminal, deviceId } = await readReadingInput(conn, day, now);
+  const computed = computeReading(input);
+  const bootstrap = await readBootstrap(conn);
+  const body = readingBodyDraft(computed, {
+    terminalId: terminal.id,
+    generatedAt: now.toISOString(),
+    clock: stamp.clock,
+    userId: opts.userId,
+    header: readingHeaderOf(bootstrap, terminal),
+  });
+  const draft = kind === 'Z' ? zBodyDraft(computed, body) : body;
+  const methods = new Map((await readKnownMethods(conn)).map((m) => [m.id, m.name]));
+  const lines = readingTextLines(draft, {
+    widthChars: opts.widthChars,
+    methodName: (id) => methods.get(id) ?? `Method #${id}`,
+    terminalName: terminal.name,
+  });
+  const problem = kind === 'Z' ? zReadingProblem(computed, today) : null;
+  return { kind, computed, draft, lines, problem, terminal, deviceId };
+}
+
 // ---- catalog item cache (in memory, rebuilt from SQL on demand) ----------------------------------------------------
 
 let catalogMemo: PosCatalog | null = null;
@@ -479,8 +793,15 @@ export interface LocalStoreExtras {
     countedCash: string;
     note: string | null;
   }): Promise<{ session: LocalDrawerSession; tally: DrawerTally }>;
-  /** Remember a refund this device made (after POST /pos/refunds recorded it) — for the drawer's expected cash. */
-  recordLocalRefund(input: { clientUuid: string; saleClientUuid: string | null; invoiceNumber: string | null; refundedAt: string }): Promise<void>;
+  /** Remember a refund this device made (after POST /pos/refunds recorded it) — for the drawer's expected cash, the
+   * readings (returns) and the device journal (REFUND entry, same transaction). `returnSeq` = the return number used. */
+  recordLocalRefund(input: {
+    clientUuid: string;
+    saleClientUuid: string | null;
+    invoiceNumber: string | null;
+    refundedAt: string;
+    returnSeq?: number | null;
+  }): Promise<void>;
 }
 
 /** `bootstrap_version` from a bootstrap response, read defensively (older servers don't send it). */
@@ -757,6 +1078,7 @@ export const localStore: LocalStore & LocalStoreExtras = {
         updateRequired: await readUpdateRequired(conn),
         drawer: await readOpenDrawer(conn),
         license: (await judgeLicense(conn)).evaluation.code,
+        zClosedThrough: (await readZState(conn)).zClosedThrough,
       }));
       if (!pre.enrollment || !pre.counters || !pre.terminal) throw new Error('This device is not enrolled.');
       const blocked =
@@ -769,6 +1091,7 @@ export const localStore: LocalStore & LocalStoreExtras = {
           pendingSales: pre.pending.offlineSales,
           license: pre.license,
           autoTimeOn: await autoTime.isOn(),
+          zClosedThrough: pre.zClosedThrough,
         }) ?? drawerSellProblem(pre.drawer, pre.terminal.id);
       if (blocked) throw new Error(blocked);
 
@@ -782,6 +1105,9 @@ export const localStore: LocalStore & LocalStoreExtras = {
       const createdAt = new Date().toISOString();
       const soldAt = new Date(payload.sold_at);
       if (Number.isNaN(soldAt.getTime())) throw new Error('Sale payload has an invalid sold_at');
+      // A Z-reading closed the sale's business day (the stamped sold_at, not the wall clock): refused.
+      const closed = zClosedReason(pre.zClosedThrough, businessDate(soldAt));
+      if (closed) throw new Error(closed);
       const invoiceNumber = formatInvoiceNumber(pre.terminal.invoice_prefix, 'SALE', seq);
       const deviceId = pre.enrollment.device_id;
 
@@ -802,6 +1128,15 @@ export const localStore: LocalStore & LocalStoreExtras = {
              VALUES (?, 'SALE', ?, ?, ?, ?, 'PENDING')`,
             [clientUuid, createdAt, payloadJson, signature, deviceId],
           );
+          // The device journal, same transaction (before the receipt prints). The printed text is the receipt the
+          // payload + its snapshot reproduce (src/sale/receipt.ts) — not stored here (v1).
+          await appendJournal(tx, {
+            kind: 'SALE',
+            createdAt,
+            refClientUuid: clientUuid,
+            body: { client_uuid: clientUuid, invoice_number: invoiceNumber, payload: JSON.parse(payloadJson) as unknown, signature },
+            printedText: null,
+          });
         }),
       );
       emitLocalStoreEvent('enqueued');
@@ -852,6 +1187,13 @@ export const localStore: LocalStore & LocalStoreExtras = {
            VALUES (?, 'VOID', ?, ?, ?, ?, 'PENDING')`,
           [clientUuid, createdAt, payloadJson, signature, pre.enrollment!.device_id],
         );
+        await appendJournal(tx, {
+          kind: 'VOID',
+          createdAt,
+          refClientUuid: clientUuid,
+          body: { client_uuid: clientUuid, sale_client_uuid: saleUuid, payload: JSON.parse(payloadJson) as unknown, signature },
+          printedText: null,
+        });
       }),
     );
     emitLocalStoreEvent('enqueued');
@@ -1043,6 +1385,13 @@ export const localStore: LocalStore & LocalStoreExtras = {
             [clientUuid, deviceId, terminal.id, terminal.name, openedAt, input.cashierUserId, input.cashierName, openingFloat, openedAt],
           );
           await insertOutboxOp(tx, { clientUuid, type: 'DRAWER_OPEN', createdAt: openedAt, payloadJson, signature, deviceId });
+          await appendJournal(tx, {
+            kind: 'DRAWER_OPEN',
+            createdAt: openedAt,
+            refClientUuid: clientUuid,
+            body: { client_uuid: clientUuid, terminal_id: terminal.id, cashier_name: input.cashierName, payload, signature },
+            printedText: null,
+          });
         }),
       );
       emitLocalStoreEvent('enqueued');
@@ -1098,6 +1447,13 @@ export const localStore: LocalStore & LocalStoreExtras = {
             [clientUuid, input.sessionUuid, input.kind, amount, reason, input.cashierUserId, input.cashierName, occurredAt, occurredAt],
           );
           await insertOutboxOp(tx, { clientUuid, type: 'DRAWER_MOVEMENT', createdAt: occurredAt, payloadJson, signature, deviceId });
+          await appendJournal(tx, {
+            kind: 'DRAWER_MOVEMENT',
+            createdAt: occurredAt,
+            refClientUuid: clientUuid,
+            body: { client_uuid: clientUuid, cashier_name: input.cashierName, payload, signature },
+            printedText: null,
+          });
         }),
       );
       emitLocalStoreEvent('enqueued');
@@ -1163,6 +1519,13 @@ export const localStore: LocalStore & LocalStoreExtras = {
           );
           if (upd.rowsAffected !== 1) throw new Error('This cash drawer is no longer open.');
           await insertOutboxOp(tx, { clientUuid, type: 'DRAWER_CLOSE', createdAt: closedAt, payloadJson, signature, deviceId });
+          await appendJournal(tx, {
+            kind: 'DRAWER_CLOSE',
+            createdAt: closedAt,
+            refClientUuid: clientUuid,
+            body: { client_uuid: clientUuid, cashier_name: input.cashierName, payload, signature },
+            printedText: null,
+          });
         }),
       );
       emitLocalStoreEvent('enqueued');
@@ -1188,10 +1551,36 @@ export const localStore: LocalStore & LocalStoreExtras = {
         const r = rows(await conn.execute('SELECT client_uuid FROM sales WHERE invoice_number = ? LIMIT 1', [input.invoiceNumber.trim()]))[0];
         saleUuid = r ? str(r.client_uuid) : null;
       }
-      await conn.execute(
-        'INSERT OR IGNORE INTO local_refunds (client_uuid, sale_client_uuid, invoice_number, refunded_at, created_at) VALUES (?, ?, ?, ?, ?)',
-        [input.clientUuid, saleUuid, input.invoiceNumber, input.refundedAt, new Date().toISOString()],
-      );
+      const enrollment = await readEnrollment(conn);
+      const terminal = await readTerminal(conn);
+      const returnNumber =
+        terminal && input.returnSeq != null && Number.isInteger(input.returnSeq) && input.returnSeq > 0
+          ? formatInvoiceNumber(terminal.invoice_prefix, 'RETURN', input.returnSeq)
+          : null;
+      const createdAt = new Date().toISOString();
+      await conn.transaction(async (tx) => {
+        const ins = await tx.execute(
+          `INSERT OR IGNORE INTO local_refunds (client_uuid, sale_client_uuid, invoice_number, refunded_at, created_at, return_number, device_id)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`,
+          [input.clientUuid, saleUuid, input.invoiceNumber, input.refundedAt, createdAt, returnNumber, enrollment?.device_id ?? null],
+        );
+        // Refunds are online (the server recorded it first); journaled here once, when recorded locally.
+        if (ins.rowsAffected === 1) {
+          await appendJournal(tx, {
+            kind: 'REFUND',
+            createdAt,
+            refClientUuid: input.clientUuid,
+            body: {
+              client_uuid: input.clientUuid,
+              sale_client_uuid: saleUuid,
+              invoice_number: input.invoiceNumber,
+              return_number: returnNumber,
+              refunded_at: input.refundedAt,
+            },
+            printedText: null,
+          });
+        }
+      });
     });
     emitLocalStoreEvent('changed');
   },
@@ -1252,6 +1641,7 @@ export const localStore: LocalStore & LocalStoreExtras = {
         pendingSales: pending.offlineSales,
         license: (await judgeLicense(conn)).evaluation.code,
         autoTimeOn: await autoTime.isOn(),
+        zClosedThrough: (await readZState(conn)).zClosedThrough,
       });
     });
   },
@@ -1425,5 +1815,327 @@ export const localStore: LocalStore & LocalStoreExtras = {
 
   async saveReceiptSnapshot(clientUuid, json) {
     await withDb((conn) => conn.execute('UPDATE sales SET receipt_json = ? WHERE client_uuid = ?', [json, clientUuid]));
+  },
+
+  // ---------------------------------------------------------------- BIR readings + device journal (docs/claude/bir-readings.md)
+
+  async readingDays() {
+    const today = businessDate((await stampClock()).at);
+    return withDb(async (conn) => {
+      const z = await readZState(conn);
+      if (!z.terminal) return { today, openDays: [], lastZ: null, zClosedThrough: null };
+      const { input } = await readReadingInput(conn, today, new Date());
+      return { today, openDays: openReadingDays(input, today), lastZ: z.previousZ, zClosedThrough: z.zClosedThrough };
+    });
+  },
+
+  async previewReading(kind, opts) {
+    const stamp = await stampClock();
+    const b = await withDb((conn) => buildReading(conn, kind, opts, stamp));
+    return {
+      kind,
+      businessDate: b.computed.businessDate,
+      body: b.draft,
+      lines: b.lines,
+      problem: b.problem,
+      warnings: b.computed.warnings,
+      lateEntries: b.computed.lateEntries,
+      openDaysBefore: b.computed.openDaysBefore,
+    } satisfies ReadingPreview;
+  },
+
+  recordReading(kind, opts) {
+    // Under counterLock: no sale is numbered between computing the reading and storing it.
+    return counterLock.run(async () => {
+      if (kind === 'Z' && opts.userId === null) throw new Error('A cashier must be signed in to print the Z-reading.');
+      const stamp = await stampClock();
+      const b = await withDb((conn) => buildReading(conn, kind, opts, stamp));
+      if (b.problem) throw new Error(b.problem);
+      const type = kind === 'Z' ? 'Z_READING' : 'X_READING';
+      const clientUuid = Crypto.randomUUID();
+      const createdAt = stamp.at.toISOString();
+      const printedText = b.lines.join('\n');
+      let payload: PosXReadingPayload | PosZReadingPayload | null = null;
+      await withDb((conn) =>
+        conn.transaction(async (tx) => {
+          if (kind === 'Z') {
+            // Re-checked inside the transaction (the unique indexes would refuse it too).
+            const last = await readDeviceLastZ(tx, b.terminal.id);
+            const draftZ = b.draft as ZBodyDraft;
+            if (last && (last.business_date >= draftZ.business_date || last.z_counter >= draftZ.z_counter)) {
+              throw new Error(`Business day ${last.business_date} already has Z-reading #${last.z_counter} — preview again.`);
+            }
+          }
+          const high = rows(await tx.execute('SELECT COALESCE(MAX(id), 0) AS id FROM outbox'))[0];
+          const journal = await appendJournal(tx, { kind: type, createdAt, refClientUuid: clientUuid, body: b.draft, printedText });
+          const full = { ...b.draft, printed_text: printedText, journal } as PosXReadingPayload | PosZReadingPayload;
+          const payloadJson = canonicalJson(full);
+          // The Z's signature over the payload that names the chain head = the journal checkpoint signed by the device key.
+          const signature = await jose.signOpPayload(full);
+          const z = kind === 'Z' ? (full as PosZReadingPayload) : null;
+          await tx.execute(
+            `INSERT INTO readings (client_uuid, type, pos_terminal_id, device_id, business_date, z_counter, new_grand_total,
+                                   journal_seq, outbox_high_id, created_at, payload_json, signature, status)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING')`,
+            [
+              clientUuid,
+              type,
+              b.terminal.id,
+              b.deviceId,
+              full.business_date,
+              z ? z.z_counter : null,
+              z ? z.new_grand_total : null,
+              journal.seq,
+              high ? num(high.id) : 0,
+              createdAt,
+              payloadJson,
+              signature,
+            ],
+          );
+          if (z) {
+            for (const e of b.computed.localEntries) {
+              await tx.execute(
+                'INSERT OR IGNORE INTO z_reading_entries (z_client_uuid, ref_client_uuid, role, sale_date) VALUES (?, ?, ?, ?)',
+                [clientUuid, e.client_uuid, e.role, e.sale_date],
+              );
+            }
+          }
+          payload = JSON.parse(payloadJson) as PosXReadingPayload | PosZReadingPayload;
+        }),
+      );
+      emitLocalStoreEvent('enqueued');
+      return { client_uuid: clientUuid, type, payload: payload!, lines: b.lines, warnings: b.computed.warnings };
+    });
+  },
+
+  listReadings(opts) {
+    const where: string[] = [];
+    const params: (string | number)[] = [];
+    if (opts?.type) {
+      where.push('type = ?');
+      params.push(opts.type);
+    }
+    if (opts?.businessDate) {
+      where.push('(business_date = ? OR (business_date IS NULL AND substr(created_at, 1, 10) = ?))');
+      params.push(opts.businessDate, opts.businessDate);
+    }
+    params.push(Math.max(1, Math.floor(opts?.limit ?? 100)));
+    return withDb(async (conn) =>
+      rows(
+        await conn.execute(
+          `SELECT * FROM readings ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY created_at DESC, rowid DESC LIMIT ?`,
+          params,
+        ),
+      ).map(readingRowFrom),
+    );
+  },
+
+  async recordReprint(input) {
+    const stamp = await stampClock();
+    const printedAt = stamp.at.toISOString();
+    let result: { payload: PosReprintPayload; lines: string[] } | null = null;
+    await withDb(async (conn) => {
+      const enrollment = await readEnrollment(conn);
+      const terminal = await readTerminal(conn);
+      if (!enrollment || !terminal) throw new Error('This device is not enrolled.');
+      let original: string | null = null;
+      if (input.document === 'RECEIPT') {
+        if (!input.printedText) throw new Error('The reprinted receipt text is required.');
+        const s = rows(await conn.execute('SELECT 1 AS x FROM sales WHERE client_uuid = ?', [input.refClientUuid]))[0];
+        if (!s) throw new Error('Sale not found on this device.');
+      } else {
+        const r = rows(
+          await conn.execute('SELECT payload_json FROM readings WHERE client_uuid = ? AND type = ?', [input.refClientUuid, input.document]),
+        )[0];
+        if (!r) throw new Error('Reading not found on this device.');
+        original = json<{ printed_text: string }>(r.payload_json).printed_text;
+      }
+      await conn.transaction(async (tx) => {
+        const count = rows(
+          await tx.execute(`SELECT COUNT(*) AS n FROM readings WHERE type = 'REPRINT' AND document = ? AND ref_client_uuid = ?`, [
+            input.document,
+            input.refClientUuid,
+          ]),
+        )[0];
+        const printNo = (count ? num(count.n) : 0) + 1;
+        const lines = original !== null ? reprintTextLines(original, printNo, printedAt, input.widthChars) : input.printedText!.split('\n');
+        const printedText = lines.join('\n');
+        const clientUuid = Crypto.randomUUID();
+        const draft = {
+          terminal_id: terminal.id,
+          printed_at: printedAt,
+          printed_by_user_id: input.userId,
+          document: input.document,
+          ref_client_uuid: input.refClientUuid,
+          print_no: printNo,
+        };
+        const high = rows(await tx.execute('SELECT COALESCE(MAX(id), 0) AS id FROM outbox'))[0];
+        const journal = await appendJournal(tx, { kind: 'REPRINT', createdAt: printedAt, refClientUuid: input.refClientUuid, body: draft, printedText });
+        const payload: PosReprintPayload = { ...draft, printed_text: printedText, journal };
+        const signature = await jose.signOpPayload(payload);
+        await tx.execute(
+          `INSERT INTO readings (client_uuid, type, pos_terminal_id, device_id, document, ref_client_uuid, print_no, journal_seq,
+                                 outbox_high_id, created_at, payload_json, signature, status)
+           VALUES (?, 'REPRINT', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING')`,
+          [
+            clientUuid,
+            terminal.id,
+            enrollment.device_id,
+            input.document,
+            input.refClientUuid,
+            printNo,
+            journal.seq,
+            high ? num(high.id) : 0,
+            printedAt,
+            canonicalJson(payload),
+            signature,
+          ],
+        );
+        result = { payload, lines };
+      });
+    });
+    emitLocalStoreEvent('enqueued');
+    return result!;
+  },
+
+  reprintCount(document, refClientUuid) {
+    return withDb(async (conn) => {
+      const r = rows(
+        await conn.execute(`SELECT COUNT(*) AS n FROM readings WHERE type = 'REPRINT' AND document = ? AND ref_client_uuid = ?`, [
+          document,
+          refClientUuid,
+        ]),
+      )[0];
+      return r ? num(r.n) : 0;
+    });
+  },
+
+  async verifyJournal() {
+    // Page by page (the lock is released between pages so selling never waits long).
+    let state: JournalVerifyState = { head: null, checked: 0 };
+    for (;;) {
+      const after = state.head?.seq ?? 0;
+      const page = await withDb(async (conn) =>
+        rows(await conn.execute('SELECT * FROM journal WHERE seq > ? ORDER BY seq LIMIT 500', [after])).map(journalFromRow),
+      );
+      if (page.length === 0) return { ok: true, checked: state.checked, head: state.head, problem: null };
+      const r = verifyJournalRun(state, page);
+      if ('problem' in r) return { ok: false, checked: state.checked, head: state.head, problem: r.problem };
+      state = r.state;
+    }
+  },
+
+  journalSummary() {
+    return withDb(async (conn) => {
+      const c = rows(await conn.execute('SELECT COUNT(*) AS n FROM journal'))[0];
+      const h = rows(await conn.execute('SELECT seq, hash FROM journal ORDER BY seq DESC LIMIT 1'))[0];
+      return { count: c ? num(c.n) : 0, head: h ? { seq: num(h.seq), hash: str(h.hash) } : null };
+    });
+  },
+
+  listJournal(opts) {
+    const where: string[] = [];
+    const params: (string | number)[] = [];
+    if (opts?.beforeSeq !== undefined) {
+      where.push('seq < ?');
+      params.push(opts.beforeSeq);
+    }
+    if (opts?.kind && (JOURNAL_KINDS as readonly string[]).includes(opts.kind)) {
+      where.push('kind = ?');
+      params.push(opts.kind);
+    }
+    params.push(Math.max(1, Math.min(500, Math.floor(opts?.limit ?? 50))));
+    return withDb(async (conn) =>
+      rows(await conn.execute(`SELECT * FROM journal ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY seq DESC LIMIT ?`, params)).map(
+        journalFromRow,
+      ),
+    );
+  },
+
+  async recordClockSample(sample) {
+    let change: ReturnType<typeof clockChangeOf> = null;
+    await withDb((conn) =>
+      conn.transaction(async (tx) => {
+        const raw = rows(await tx.execute('SELECT value FROM meta WHERE key = ?', [META_CLOCK_SAMPLE]))[0];
+        const prev = raw ? jsonOrNull<ClockSample>(raw.value) : null;
+        change = clockChangeOf(prev, sample);
+        if (change) {
+          await appendJournal(tx, { kind: 'CLOCK_CHANGE', createdAt: new Date(sample.wallMs).toISOString(), refClientUuid: null, body: change, printedText: null });
+        }
+        if (clockSampleNeedsSave(prev, sample, change)) {
+          await tx.execute('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)', [META_CLOCK_SAMPLE, JSON.stringify(sample)]);
+        }
+      }),
+    );
+    return change;
+  },
+
+  sendableReadingOps(limit) {
+    const lim = Math.max(1, Math.floor(limit));
+    // Insertion order. Sent only when every outbox op created before the reading is final (RECORDED / DUPLICATE /
+    // REJECTED) — the server then has every sale the reading names.
+    return withDb(async (conn) =>
+      rows(
+        await conn.execute(
+          `SELECT * FROM readings r
+            WHERE r.status = 'PENDING'
+              AND NOT EXISTS (SELECT 1 FROM outbox o WHERE o.status = 'PENDING' AND o.id <= r.outbox_high_id)
+            ORDER BY r.rowid LIMIT ?`,
+          [lim],
+        ),
+      ).map(readingOpFromRow),
+    );
+  },
+
+  async applyReadingResults(results) {
+    if (!results.length) return;
+    const now = new Date().toISOString();
+    await withDb((conn) =>
+      conn.transaction(async (tx) => {
+        for (const r of results) {
+          await tx.execute(
+            `UPDATE readings SET status = ?, result_json = ?, done_at = ?, last_error = ? WHERE client_uuid = ? AND status <> 'DONE'`,
+            [r.status === 'REJECTED' ? 'REJECTED' : 'DONE', JSON.stringify(r), now, r.error, r.client_uuid],
+          );
+        }
+      }),
+    );
+    emitLocalStoreEvent('changed');
+  },
+
+  async markReadingAttempt(clientUuids, error) {
+    if (!clientUuids.length) return;
+    const now = new Date().toISOString();
+    await withDb((conn) =>
+      conn.transaction(async (tx) => {
+        for (const id of clientUuids) {
+          await tx.execute(
+            `UPDATE readings SET attempts = attempts + 1, last_attempt_at = ?, last_error = ? WHERE client_uuid = ? AND status = 'PENDING'`,
+            [now, error, id],
+          );
+        }
+      }),
+    );
+  },
+
+  readingQueueStatus() {
+    return withDb(async (conn) => {
+      const c = rows(
+        await conn.execute(
+          `SELECT SUM(CASE WHEN status = 'PENDING' THEN 1 ELSE 0 END) AS pending,
+                  SUM(CASE WHEN status = 'REJECTED' THEN 1 ELSE 0 END) AS rejected,
+                  SUM(CASE WHEN status = 'PENDING' AND EXISTS (SELECT 1 FROM outbox o WHERE o.status = 'PENDING' AND o.id <= readings.outbox_high_id)
+                           THEN 1 ELSE 0 END) AS waiting
+             FROM readings`,
+        ),
+      )[0];
+      const e = rows(
+        await conn.execute(
+          `SELECT last_error FROM readings WHERE status = 'PENDING' AND last_error IS NOT NULL ORDER BY last_attempt_at DESC LIMIT 1`,
+        ),
+      )[0];
+      const n = (v: Row[string] | undefined) => (v === null || v === undefined ? 0 : num(v));
+      return { pending: n(c?.pending), waiting: n(c?.waiting), rejected: n(c?.rejected), lastError: e ? strOrNull(e.last_error) : null };
+    });
   },
 };

@@ -1,0 +1,353 @@
+// Self-test of the tablet's BIR readings core (docs/claude/bir-readings.md) — pure code, no device, DB or server:
+//   * src/bir/journal.ts — sha256 (vs Node's crypto), the hash chain, tamper / gap / reorder detection;
+//   * src/bir/readings.ts — one sale's figures from its payload (shared pricing), the reading computation (roles SALE /
+//     VOIDED_SALE / REFUND / LATE_VOID, late entries, open days, first-Z opening, server-reported days), the identities
+//     gross − discounts − returns − voids = net, VATable + VAT + exempt + zero = net, payments + withholding = net, the
+//     GROSS grand-total chain and the gapless Z counter over several days, the Z rules (zReadingProblem, zClosedReason);
+//   * src/bir/readingText.ts — the printed lines fit the width; src/bir/clockChange.ts — set clock / time zone.
+//
+// Run from the app root:
+//   ../GamotERP/apps/pharma/backend/node_modules/.bin/tsx --tsconfig ./tsconfig.json scripts/readings-selftest.ts
+// Exit code 0 = all passed, 1 = a check failed.
+import type { SalePayload } from '@pos-api/contract';
+
+import { clockChangeOf, clockSampleNeedsSave } from '../src/bir/clockChange';
+import { GENESIS_HASH, nextJournalEntry, sha256Hex, verifyJournalChain, type JournalEntry } from '../src/bir/journal';
+import { lastZOf } from '../src/bir/readingContract';
+import {
+  centsText,
+  computeReading,
+  figuresPayload,
+  openReadingDays,
+  readingBodyDraft,
+  resolvePreviousZ,
+  saleFiguresOf,
+  zBodyDraft,
+  zClosedReason,
+  zReadingProblem,
+  type ItemFlags,
+  type LocalEntryRole,
+  type PreviousZ,
+  type ReadingInput,
+  type ReadingRefund,
+  type ReadingSale,
+} from '../src/bir/readings';
+import { readingTextLines, reprintTextLines } from '../src/bir/readingText';
+
+declare const process: { exitCode?: number };
+declare const require: (id: string) => unknown;
+// Node only (the app never runs this file): the reference sha256.
+const { createHash } = require('node:crypto') as { createHash: (alg: string) => { update: (s: string, enc: string) => { digest: (enc: string) => string } } };
+
+let failures = 0;
+let checks = 0;
+function check(name: string, ok: boolean, detail?: unknown): void {
+  checks++;
+  if (!ok) {
+    failures++;
+    console.log(`FAIL ${name}${detail !== undefined ? ` — ${JSON.stringify(detail)}` : ''}`);
+  }
+}
+const eq = (name: string, a: unknown, b: unknown) => check(name, JSON.stringify(a) === JSON.stringify(b), { got: a, want: b });
+
+// ---- sha256 + journal chain ------------------------------------------------------------------------------------------
+for (const s of ['', 'abc', 'GamotERP ₱1,234.50 — ñ 🧾', 'x'.repeat(1000)]) {
+  eq(`sha256Hex("${s.slice(0, 12)}…") = node`, sha256Hex(s), createHash('sha256').update(s, 'utf8').digest('hex'));
+}
+
+function chain(n: number): JournalEntry[] {
+  const out: JournalEntry[] = [];
+  let head: { seq: number; hash: string } | null = null;
+  for (let i = 0; i < n; i++) {
+    const e = nextJournalEntry(head, {
+      kind: i % 3 === 0 ? 'SALE' : i % 3 === 1 ? 'VOID' : 'Z_READING',
+      created_at: new Date(Date.UTC(2026, 11, 1, 0, i)).toISOString(),
+      ref_client_uuid: `uuid-${i}`,
+      body: { i, amount: `${i}.50`, nested: { b: [1, 2, { z: null }], a: 'ñ' } },
+      printed_text: i % 2 ? `line ${i}\nline two` : null,
+    });
+    out.push(e);
+    head = { seq: e.seq, hash: e.hash };
+  }
+  return out;
+}
+const good = chain(12);
+eq('journal: first prev_hash = genesis', good[0]!.prev_hash, GENESIS_HASH);
+check('journal: seq 1..n', good.every((e, i) => e.seq === i + 1));
+const v = verifyJournalChain(good);
+check('journal: intact chain verifies', v.ok && v.checked === 12, v);
+const tamperedBody = good.map((e) => (e.seq === 5 ? { ...e, body: { ...(e.body as object), amount: '999.00' } } : e));
+const t1 = verifyJournalChain(tamperedBody);
+check('journal: altered body → caught at #5', !t1.ok && t1.problem.seq === 5, t1);
+const tamperedText = good.map((e) => (e.seq === 4 ? { ...e, printed_text: 'changed' } : e));
+const t2 = verifyJournalChain(tamperedText);
+check('journal: altered printed text → caught at #4', !t2.ok && t2.problem.seq === 4, t2);
+const removed = good.filter((e) => e.seq !== 7);
+const t3 = verifyJournalChain(removed);
+check('journal: removed entry → gap at #8', !t3.ok && t3.problem.seq === 8, t3);
+// Re-hashing the altered entry alone isn't enough: the next entry's prev_hash no longer matches.
+const rehashed = good.map((e) => {
+  if (e.seq !== 6) return e;
+  const forged = nextJournalEntry({ seq: 5, hash: good[4]!.hash }, { ...e, body: { forged: true } });
+  return forged;
+});
+const t4 = verifyJournalChain(rehashed);
+check('journal: forged + re-hashed entry → caught at the next (#7)', !t4.ok && t4.problem.seq === 7, t4);
+const swapped = [...good];
+[swapped[2], swapped[3]] = [swapped[3]!, swapped[2]!];
+const t5 = verifyJournalChain(swapped);
+check('journal: reordered entries → caught', !t5.ok && t5.problem.seq === 4, t5);
+const t6 = verifyJournalChain(good.slice(1));
+check('journal: missing first entry → caught', !t6.ok, t6);
+check('journal: empty chain verifies', verifyJournalChain([]).ok);
+
+// ---- one sale's figures ----------------------------------------------------------------------------------------------
+const FLAGS: Record<number, { isVatable: boolean; scPwdEligible: boolean; soloParentEligible?: boolean }> = {
+  1: { isVatable: true, scPwdEligible: true },
+  2: { isVatable: false, scPwdEligible: false },
+  3: { isVatable: true, scPwdEligible: false },
+  4: { isVatable: true, scPwdEligible: true, soloParentEligible: true },
+};
+const flags: ItemFlags = (id) => FLAGS[id] ?? { isVatable: true, scPwdEligible: false };
+
+let seq = 0;
+function payload(p: Partial<SalePayload> & { lines: SalePayload['lines'] }, totalPaid?: string): SalePayload {
+  seq++;
+  const base = {
+    cashier_user_id: 7,
+    sold_by_user_id: 7,
+    invoice_seq: seq,
+    sold_at: '2026-12-05T02:00:00.000Z',
+    catalog_version: 'v',
+    app_version: '1.7.0',
+    offline: true,
+    pricing_channel_id: 1,
+    client: null,
+    payments: [] as SalePayload['payments'],
+    totals: { subtotal: '0', total_item_discount: '0', transaction_discount_amount: '0', total_statutory_discount: '0', vat_exempt_sales: '0', total_vat: '0', grand_total: '0' },
+    ...p,
+  } as SalePayload;
+  // Fill totals + one CASH payment from the same shared pricing (as the cart would have).
+  const f = saleFiguresOf(base, flags);
+  base.totals = { ...base.totals, grand_total: centsText(f.grandTotal) };
+  const due = f.grandTotal - f.withholding;
+  base.payments = p.payments ?? [{ payment_method_id: 1, amount: totalPaid ?? centsText(due), tendered_amount: centsText(due) }];
+  return base;
+}
+
+const plain = payload({ lines: [{ sku_id: 3, quantity: 2, unit_price: '100.00' }, { sku_id: 2, quantity: 1, unit_price: '50.00' }] });
+const fPlain = saleFiguresOf(plain, flags);
+eq('plain (VAT on top): amount', fPlain.amount, 25000);
+eq('plain: VAT 12% on vatable only', fPlain.vat, 2400);
+eq('plain: grand total', fPlain.grandTotal, 27400);
+eq('plain: vatable base', fPlain.vatableBase, 20000);
+check('plain: base + VAT = grand total', fPlain.base + fPlain.vat === fPlain.grandTotal);
+
+const incl = payload({ prices_include_vat: true, lines: [{ sku_id: 3, quantity: 3, unit_price: '99.99' }, { sku_id: 2, quantity: 1, unit_price: '10.00' }], transaction_discount_amount: '15.00', transaction_discount_reason: 'x' });
+const fIncl = saleFiguresOf(incl, flags);
+const txIncl = fIncl.amount - fIncl.item - fIncl.base - Object.values(fIncl.stat).reduce((a, b) => a + b, 0);
+check('VAT-inclusive: transaction discount as applied ≥ 0', txIncl >= 0, txIncl);
+check('VAT-inclusive: base + VAT = grand total', fIncl.base + fIncl.vat === fIncl.grandTotal);
+check('VAT-inclusive: amount + VAT − tx = grand total', fIncl.amount + fIncl.vat - txIncl - fIncl.item === fIncl.grandTotal, { fIncl, txIncl });
+
+const senior = payload({
+  lines: [{ sku_id: 1, quantity: 1, unit_price: '200.00' }, { sku_id: 3, quantity: 1, unit_price: '100.00' }],
+  statutory_discount: { type: 'SENIOR', id_number: 'S1', first_name: 'A', middle_name: null, last_name: 'B', id_issuer: null, id_expiry_date: null, birth_date: null },
+});
+const fSenior = saleFiguresOf(senior, flags);
+eq('senior: 20% off the eligible line, per type', fSenior.stat, { SENIOR: 4000, PWD: 0, NAAC: 0, SOLO_PARENT: 0, MEDAL_OF_VALOR: 0 });
+eq('senior: the statutory line is VAT-exempt (vatable = the other line only)', fSenior.vatableBase, 10000);
+
+const multi = payload({
+  lines: [
+    { sku_id: 1, quantity: 1, unit_price: '200.00', statutory_type: 'PWD' },
+    { sku_id: 4, quantity: 1, unit_price: '100.00', statutory_type: 'SOLO_PARENT' },
+  ],
+  statutory_cards: [
+    { type: 'PWD', id_number: 'P', first_name: 'A', middle_name: null, last_name: 'B', id_issuer: null, id_expiry_date: '2030-01-01', birth_date: null, rate: '20.00', vat_exempt: true },
+    { type: 'SOLO_PARENT', id_number: 'SP', first_name: 'C', middle_name: null, last_name: 'D', id_issuer: null, id_expiry_date: '2030-01-01', birth_date: null, rate: '10.00', vat_exempt: true },
+  ],
+});
+const fMulti = saleFiguresOf(multi, flags);
+eq('several cards: discount split by the line card', fMulti.stat, { SENIOR: 0, PWD: 4000, NAAC: 0, SOLO_PARENT: 1000, MEDAL_OF_VALOR: 0 });
+
+const billed = payload({
+  lines: [{ sku_id: 3, quantity: 10, unit_price: '100.00' }],
+  client_company_id: 9,
+  withholding: { ewt_rate: '1.00', vat_rate: '5.00', ewt_amount: '10.00', vat_amount: '50.00' },
+});
+const fBilled = saleFiguresOf(billed, flags);
+eq('bill to company: withholding = EWT + VAT withheld', fBilled.withholding, 6000);
+eq('bill to company: paid = grand total − withholding', fBilled.payments[0]!.amount, fBilled.grandTotal - 6000);
+
+// ---- the reading -----------------------------------------------------------------------------------------------------
+const at = (day: string, hh: number) => new Date(`${day}T${String(hh).padStart(2, '0')}:00:00+08:00`).toISOString();
+function sale(id: string, day: string, hh: number, p: SalePayload, extra: Partial<ReadingSale> = {}): ReadingSale {
+  return { client_uuid: id, invoice_number: `POS1-${id.padStart(6, '0')}`, sold_at: at(day, hh), voided_at: null, reported_as: null, void_reported: false, figures: saleFiguresOf(p, flags), ...extra };
+}
+function identities(name: string, r: ReturnType<typeof computeReading>) {
+  const f = r.figures;
+  const stat = f.sc_discount + f.pwd_discount + f.naac_discount + f.solo_parent_discount + f.medal_of_valor_discount;
+  check(`${name}: gross − discounts − returns − voids = net`, f.gross_sales - stat - f.item_discount - f.transaction_discount - f.returns_amount - f.voids_amount === f.net_sales);
+  check(`${name}: VATable + VAT + exempt + zero-rated = net`, f.vatable_sales + f.vat_amount + f.vat_exempt_sales + f.zero_rated_sales === f.net_sales, f);
+  check(`${name}: payments + withholding = net`, f.payments_total + f.withholding_amount === f.net_sales, f);
+  eq(`${name}: no warnings`, r.warnings.filter((w) => !w.startsWith('Refund ')), []);
+  const fp = figuresPayload(f);
+  eq(`${name}: total_discount string`, fp.total_discount, centsText(stat + f.item_discount + f.transaction_discount));
+  eq(`${name}: vat_adjustment always 0.00`, fp.vat_adjustment, '0.00');
+}
+
+const D1 = '2026-12-03';
+const D2 = '2026-12-04';
+const D3 = '2026-12-05';
+const prevZ: PreviousZ = { z_counter: 41, business_date: '2026-12-02', new_grand_total: '100000.00' };
+const reportedSale = sale('90', '2026-12-02', 10, payload({ lines: [{ sku_id: 3, quantity: 1, unit_price: '500.00' }] }), {
+  reported_as: 'SALE',
+  voided_at: at(D3, 9), // can't really happen (voids are same-day) — exercises LATE_VOID like the server's rule
+});
+const refundOk: ReadingRefund = { client_uuid: 'r1', return_number: 'POS1-RT-000003', refunded_at: at(D3, 11), reported: false, sale: saleFiguresOf(plain, flags) };
+const refundForeign: ReadingRefund = { client_uuid: 'r2', return_number: 'POS1-RT-000004', refunded_at: at(D3, 12), reported: false, sale: null };
+const input: ReadingInput = {
+  day: D3,
+  now: new Date(at(D3, 20)),
+  previousZ: prevZ,
+  serverReportedThrough: null,
+  sales: [
+    sale('1', D3, 9, plain),
+    sale('2', D3, 10, incl),
+    sale('3', D3, 11, senior),
+    sale('4', D3, 12, multi),
+    sale('5', D3, 13, billed),
+    sale('6', D3, 14, payload({ lines: [{ sku_id: 3, quantity: 1, unit_price: '80.00' }] }), { voided_at: at(D3, 15) }),
+    sale('7', D1, 16, payload({ lines: [{ sku_id: 2, quantity: 2, unit_price: '30.00' }] })), // late, an open day
+    sale('8', D3, 23, payload({ lines: [{ sku_id: 3, quantity: 1, unit_price: '10.00' }] })), // still today (Manila)
+    sale('9', '2026-12-06', 0, payload({ lines: [{ sku_id: 3, quantity: 1, unit_price: '10.00' }] })), // tomorrow: out
+    reportedSale,
+  ],
+  refunds: [refundOk, refundForeign],
+  drawers: [
+    { session_client_uuid: 'd1', status: 'CLOSED', opened_at: at(D3, 8), closed_at: at(D3, 21), opening_float: '1000.00', expected_cash: '5000.00', counted_cash: '4990.00', tally: { cashSales: 3990, cashIn: 100, cashOut: 90, expected: 5000 } },
+    { session_client_uuid: 'd0', status: 'CLOSED', opened_at: at(D1, 8), closed_at: at(D1, 20), opening_float: '1.00', expected_cash: '1.00', counted_cash: '1.00', tally: { cashSales: 0, cashIn: 0, cashOut: 0, expected: 1 } },
+  ],
+};
+const r = computeReading(input);
+identities('day reading', r);
+const roleOf = (id: string) => r.entries.filter((e) => e.client_uuid === id).map((e) => e.role);
+eq('roles: plain sale', roleOf('1'), ['SALE']);
+eq('roles: voided today', roleOf('6'), ['VOIDED_SALE']);
+eq('roles: refund', roleOf('r1'), ['REFUND']);
+eq('roles: late void of a reported sale', roleOf('90'), ['LATE_VOID']);
+eq('roles: tomorrow is not on it', roleOf('9'), []);
+eq('roles: 23:00 Manila is still the day', roleOf('8'), ['SALE']);
+eq('counts', r.counts, { sales: 7, refunds: 2, voids: 2, late: 2 });
+eq('open days before (late sale after the last Z)', r.openDaysBefore, [D1]);
+eq('late entries', r.lateEntries.map((e) => [e.client_uuid, e.role]), [['7', 'SALE'], ['90', 'LATE_VOID']]);
+eq('beginning / ending invoice (the day only, voided included)', [r.beginningInvoice, r.endingInvoice], ['POS1-000001', 'POS1-000008']);
+eq('beginning / ending return', [r.beginningReturn, r.endingReturn], ['POS1-RT-000003', 'POS1-RT-000004']);
+check('foreign refund → a warning, counted', r.warnings.some((w) => w.startsWith('Refund POS1-RT-000004')));
+eq('voids = voided today + late void', r.figures.voids_amount, saleFiguresOf(payload({ lines: [{ sku_id: 3, quantity: 1, unit_price: '80.00' }] }), flags).grandTotal + reportedSale.figures.grandTotal);
+eq('returns = refunded grand total', r.figures.returns_amount, fPlain.grandTotal);
+eq('withholding: from the billed sale', r.figures.withholding_amount, 6000);
+eq('drawer: only the session overlapping the day', r.cashDrawer.map((d) => d.session_client_uuid), ['d1']);
+eq('drawer: closed in day → stored counted / variance', [r.cashDrawer[0]!.counted_cash, r.cashDrawer[0]!.variance], ['4990.00', '-10.00']);
+eq('grand total: previous + gross', r.newGrandTotal, 10000000 + r.figures.gross_sales);
+eq('Z counter: previous + 1', r.zCounter, 42);
+eq('Z problem: open day first', zReadingProblem(r, D3), `Print the Z-reading of ${D1} first — it still has sales that no Z-reading reported.`);
+eq('open reading days', openReadingDays(input, D3), [D1, D3]);
+
+// ---- several Z's in a row: gapless counter, GROSS chain never decreasing ------------------------------------------
+{
+  const reported = new Map<string, LocalEntryRole[]>();
+  const all: ReadingSale[] = [
+    sale('a1', D1, 9, payload({ lines: [{ sku_id: 3, quantity: 1, unit_price: '100.00' }] })),
+    sale('a2', D1, 10, payload({ lines: [{ sku_id: 3, quantity: 1, unit_price: '100.00' }] }), { voided_at: at(D1, 11) }),
+    sale('b1', D2, 9, payload({ lines: [{ sku_id: 1, quantity: 2, unit_price: '75.00' }] })),
+    sale('c1', D3, 9, payload({ lines: [{ sku_id: 2, quantity: 1, unit_price: '1.00' }] })),
+  ];
+  let last: PreviousZ | null = { z_counter: 0, business_date: '2026-12-01', new_grand_total: '0.00' };
+  const counters: number[] = [];
+  const totals: number[] = [];
+  for (const day of [D1, D2, D3]) {
+    const sales = all.map((s) => {
+      const roles = reported.get(s.client_uuid) ?? [];
+      const first = roles.find((x) => x !== 'LATE_VOID') ?? null;
+      return { ...s, reported_as: first, void_reported: roles.some((x) => x === 'VOIDED_SALE' || x === 'LATE_VOID' || x === 'OPENING_VOIDED') };
+    });
+    const z = computeReading({ day, now: new Date(at(day, 22)), previousZ: last, serverReportedThrough: null, sales, refunds: [], drawers: [] });
+    identities(`chain ${day}`, z);
+    check(`chain ${day}: Z allowed`, zReadingProblem(z, D3) === null, zReadingProblem(z, D3));
+    for (const e of z.localEntries) reported.set(e.client_uuid, [...(reported.get(e.client_uuid) ?? []), e.role]);
+    const draft = zBodyDraft(z, readingBodyDraft(z, { terminalId: 3, generatedAt: at(day, 22), userId: 7, header: { min: null, serial_number: null, ptu_number: null, ptu_issued_at: null, tin: null, business_name: 'B', branch_name: 'X' } }));
+    eq(`chain ${day}: previous = last new`, draft.previous_grand_total, last!.new_grand_total);
+    eq(`chain ${day}: sales for the day = gross`, draft.sales_for_the_day, draft.figures.gross_sales);
+    check(`chain ${day}: never below previous`, Number(draft.new_grand_total) >= Number(draft.previous_grand_total));
+    counters.push(draft.z_counter);
+    totals.push(Number(draft.new_grand_total));
+    last = { z_counter: draft.z_counter, business_date: day, new_grand_total: draft.new_grand_total };
+    // Printed text fits the paper.
+    for (const w of [32, 48]) {
+      const lines = readingTextLines(draft, { widthChars: w, methodName: (id) => `Method ${id}` });
+      check(`text ${day} @${w}: fits`, lines.every((l) => l.length <= w), lines.filter((l) => l.length > w));
+      check(`text ${day} @${w}: has the counter`, lines.some((l) => l.startsWith('Z counter') && l.endsWith(String(draft.z_counter))));
+    }
+  }
+  eq('chain: gapless counter', counters, [1, 2, 3]);
+  check('chain: grand total non-decreasing', totals.every((t, i) => i === 0 || t >= totals[i - 1]!), totals);
+  // A Z of the same day again / an earlier day → refused.
+  const again = computeReading({ day: D3, now: new Date(at(D3, 23)), previousZ: last, serverReportedThrough: null, sales: [], refunds: [], drawers: [] });
+  check('same day again → refused', zReadingProblem(again, D3)?.includes('already closed') === true);
+  const earlier = computeReading({ day: D2, now: new Date(at(D3, 23)), previousZ: last, serverReportedThrough: null, sales: [], refunds: [], drawers: [] });
+  check('earlier day after a later Z → refused', zReadingProblem(earlier, D3)?.startsWith('A later business day') === true);
+  check('future day → refused', zReadingProblem({ ...earlier, businessDate: '2026-12-06' }, D3)?.includes("hasn't started") === true);
+}
+
+// ---- the first Z: opening accumulated sales -----------------------------------------------------------------------
+{
+  const s1 = sale('o1', D1, 9, payload({ lines: [{ sku_id: 3, quantity: 1, unit_price: '100.00' }] }));
+  const s2 = sale('o2', D1, 9, payload({ lines: [{ sku_id: 3, quantity: 1, unit_price: '50.00' }] }), { voided_at: at(D1, 10) });
+  const s3 = sale('o3', D3, 9, payload({ lines: [{ sku_id: 3, quantity: 1, unit_price: '10.00' }] }));
+  const z = computeReading({ day: D3, now: new Date(at(D3, 22)), previousZ: null, serverReportedThrough: null, sales: [s1, s2, s3], refunds: [], drawers: [] });
+  identities('first Z', z);
+  eq('first Z: opening gross = sale (amount + VAT) + voided (grand total)', z.openingGross, 11200 + 5600);
+  eq('first Z: previous = opening', z.previousGrandTotal, z.openingGross);
+  eq('first Z: counter 1', z.zCounter, 1);
+  eq('first Z: OPENING roles stay local', z.localEntries.filter((e) => e.role.startsWith('OPENING')).map((e) => e.role), ['OPENING', 'OPENING_VOIDED']);
+  check('first Z: OPENING never sent', z.entries.every((e) => !e.role.startsWith('OPENING')));
+  eq('first Z: no late entries, no open days', [z.counts.late, z.openDaysBefore], [0, []]);
+}
+
+// ---- bootstrap last_z (server ahead): its days count as reported ---------------------------------------------------
+{
+  eq('lastZOf: missing → null', lastZOf({ terminal: { bir: {} } }), null);
+  eq('lastZOf: read', lastZOf({ terminal: { bir: { last_z: { z_counter: 5, business_date: D2, new_grand_total: '10.00' } } } }), { z_counter: 5, business_date: D2, new_grand_total: '10.00' });
+  eq('lastZOf: malformed → null', lastZOf({ terminal: { bir: { last_z: { z_counter: 'x', business_date: D2, new_grand_total: '1' } } } }), null);
+  const server = { z_counter: 5, business_date: D2, new_grand_total: '10.00' };
+  eq('resolve: server newer', resolvePreviousZ({ z_counter: 4, business_date: D1, new_grand_total: '5.00' }, server), { previousZ: server, serverReportedThrough: D2 });
+  eq('resolve: device equal / newer wins', resolvePreviousZ({ z_counter: 5, business_date: D2, new_grand_total: '10.00' }, server).serverReportedThrough, null);
+  const old = sale('s1', D1, 9, payload({ lines: [{ sku_id: 3, quantity: 1, unit_price: '100.00' }] }));
+  const today = sale('s2', D3, 9, payload({ lines: [{ sku_id: 3, quantity: 1, unit_price: '100.00' }] }));
+  const z = computeReading({ day: D3, now: new Date(at(D3, 22)), previousZ: server, serverReportedThrough: D2, sales: [old, today], refunds: [], drawers: [] });
+  eq('server-reported days are not late entries', z.entries.map((e) => e.client_uuid), ['s2']);
+  eq('server chain continues', [z.zCounter, z.previousGrandTotal], [6, 1000]);
+}
+
+// ---- selling after a Z ------------------------------------------------------------------------------------------------
+check('zClosedReason: no Z → sells', zClosedReason(null, D3) === null);
+check('zClosedReason: Z of today → refused', zClosedReason(D3, D3) !== null);
+check('zClosedReason: Z of yesterday → sells today', zClosedReason(D2, D3) === null);
+
+// ---- reprint text + clock watch ---------------------------------------------------------------------------------------
+{
+  const lines = reprintTextLines('A\nB', 2, at(D3, 10), 32);
+  check('reprint: marked with its number', lines.some((l) => l.includes('R E P R I N T  #2')) && lines.slice(-2).join('|') === 'A|B');
+  const base = { wallMs: 1_000_000_000_000, elapsedMs: 50_000, bootId: 'b1', tzOffsetMin: -480 };
+  check('clock: normal passage → no change', clockChangeOf(base, { ...base, wallMs: base.wallMs + 60_000, elapsedMs: base.elapsedMs + 60_000 }) === null);
+  eq('clock: set back 1 h', clockChangeOf(base, { ...base, wallMs: base.wallMs - 3_600_000 + 1000, elapsedMs: base.elapsedMs + 1000 })?.kind, 'SET_BACK');
+  eq('clock: set forward 10 min', clockChangeOf(base, { ...base, wallMs: base.wallMs + 600_000, elapsedMs: base.elapsedMs })?.kind, 'SET_FORWARD');
+  check('clock: 4 min drift → ignored', clockChangeOf(base, { ...base, wallMs: base.wallMs + 240_000 }) === null);
+  eq('clock: time zone', clockChangeOf(base, { ...base, tzOffsetMin: 0 })?.kind, 'TIME_ZONE');
+  check('clock: reboot → nothing to compare, save', clockChangeOf(base, { ...base, bootId: 'b2', wallMs: 0 }) === null && clockSampleNeedsSave(base, { ...base, bootId: 'b2' }, null));
+}
+
+console.log(`${checks - failures}/${checks} passed`);
+if (failures > 0) process.exitCode = 1;

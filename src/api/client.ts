@@ -53,6 +53,7 @@ import type {
   SyncRequest,
   SyncResponse,
 } from '@pos-api/contract';
+import type { PosReadingOp, PosReadingsRequest, PosReadingsResponse } from '../bir/readingContract';
 import { appVersionName } from '../config/runtime';
 import { serverConfig } from '../config/serverConfig';
 import { ApiError } from '../contracts';
@@ -430,6 +431,11 @@ export const api: PosApi = {
   async sync(ops: SyncOp[]) {
     const body: SyncRequest = { ops };
     return send<SyncResponse>({ method: 'POST', path: '/pos/sync', body, auth: 'device', timeoutMs: LONG_TIMEOUT_MS });
+  },
+
+  async readings(ops: PosReadingOp[]) {
+    const body: PosReadingsRequest = { ops };
+    return send<PosReadingsResponse>({ method: 'POST', path: '/pos/readings', body, auth: 'device', timeoutMs: LONG_TIMEOUT_MS });
   },
 
   async refund(input: PosRefundRequest) {

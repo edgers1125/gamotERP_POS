@@ -53,7 +53,7 @@ function anchorSupported(): boolean {
 }
 
 /** Monotonic ms-since-boot + boot id; null when it cannot be read or the boot id is unknown. */
-async function readMonotonic(): Promise<{ elapsedMs: number; bootId: string } | null> {
+export async function readMonotonic(): Promise<{ elapsedMs: number; bootId: string } | null> {
   try {
     if (isExpoGo) return { elapsedMs: Date.now(), bootId: 'expo-go' };
     if (!NativePosDevice || typeof NativePosDevice.getClockAnchor !== 'function') return null;
