@@ -17,6 +17,8 @@ are the shared `@shared/statutory-rules` + shared pricing; the company's rules c
 | `src/components/sale/CartLineRow.tsx` | per-line card picker, card chip / note, Promo-vs-card choice |
 | `src/screens/SellScreen.tsx` | cards listed under the client, "+ Add another card", extra-card rows (Edit) |
 | `src/screens/PaymentScreen.tsx` | every card (type + ID), "<card> chosen over the promo" |
+| `src/screens/SettingsScreen.tsx` | "Statutory discounts" group: the company's rules read-only (rate · VAT per type, cards per sale) — edited on the web only |
+| `src/components/sale/ProductSearch.tsx` | "SC/PWD" and "Solo Parent" badges on product tiles |
 | `scripts/statutory-selftest.ts` | maths / rules self-test (65 checks) |
 
 ## Screen behaviour
