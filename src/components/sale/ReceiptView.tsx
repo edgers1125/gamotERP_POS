@@ -9,7 +9,7 @@
 // every size is scaled by the same factor, so proportions match the web receipt exactly.
 import { useEffect, useState, type ReactNode } from 'react';
 import { Image, StyleSheet, Text, View, type StyleProp, type TextStyle, type ViewStyle } from 'react-native';
-import { RECEIPT_NOT_VALID_FOR_INPUT_TAX, RECEIPT_VALIDITY_NOTE, formatReceiptMoney, receiptPaperWidthMm, type ReceiptData, type ReceiptFontKey } from '@shared/receipt-layout';
+import { RECEIPT_NOT_VALID_FOR_INPUT_TAX, formatReceiptMoney, receiptPaperWidthMm, type ReceiptData, type ReceiptFontKey } from '@shared/receipt-layout';
 import { fontFamily } from '../../ui/theme';
 
 const MM = 5; // dp per millimetre of paper
@@ -94,6 +94,7 @@ export function ReceiptView({ data }: { data: ReceiptData }) {
       ) : null}
       {marks.voided ? <Banner>VOID</Banner> : null}
       {marks.is_return ? <Banner>RETURN</Banner> : null}
+      {data.correction_note ? <Center style={bold}>{data.correction_note}</Center> : null}
       {marks.reprint ? (
         <View style={{ marginBottom: 2 * MM }}>
           <Center style={[bold, { letterSpacing: 0.25 * fs }]}>*** REPRINT ***</Center>
@@ -256,7 +257,8 @@ export function ReceiptView({ data }: { data: ReceiptData }) {
         <Center style={small}>
           PTU No.: {dash(data.provider.ptu_no)} · Date Issued: {dash(data.provider.ptu_issued)}
         </Center>
-        <Center style={[small, bold, { marginTop: 1.5 * MM }]}>{data.provider.validity_note ?? RECEIPT_VALIDITY_NOTE}</Center>
+        {/* validity_note: always null since BIR plan §9 (2026-12-04); printed only when an old payload carries one. */}
+        {data.provider.validity_note ? <Center style={[small, bold, { marginTop: 1.5 * MM }]}>{data.provider.validity_note}</Center> : null}
       </View>
 
       {marks.reprint ? <Center style={[bold, { letterSpacing: 0.25 * fs, marginTop: 2.5 * MM }]}>*** REPRINT ***</Center> : null}

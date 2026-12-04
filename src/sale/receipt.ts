@@ -320,6 +320,8 @@ export function receiptTextLines(r: ReceiptData): string[] {
   // 10. Marks
   if (r.marks.voided) banner('VOID');
   if (r.marks.is_return) banner('RETURN');
+  // BIR "Correct invoice" (C1): "CANCELLED — replaced by <no.>" / "Replaces cancelled invoice <no.>"; null = none.
+  if (r.correction_note) centered(r.correction_note);
   if (r.marks.reprint) {
     push(center('*** REPRINT ***', w));
     if (r.reprinted_at_display) push(center(`Reprinted ${r.reprinted_at_display}`, w));
@@ -422,8 +424,11 @@ export function receiptTextLines(r: ReceiptData): string[] {
   centered(`BIR Accreditation No.: ${dash(pv.accreditation_no)}`);
   centered(`Issued: ${dash(pv.accreditation_issued)} · Until: ${dash(pv.accreditation_valid_until)}`);
   centered(`PTU No.: ${dash(pv.ptu_no)} · Date Issued: ${dash(pv.ptu_issued)}`);
-  push('');
-  centered(pv.validity_note);
+  // validity_note: always null since BIR plan §9 (2026-12-04) — printed only when an old payload still carries one.
+  if (pv.validity_note) {
+    push('');
+    centered(pv.validity_note);
+  }
   if (r.marks.reprint) push('', center('*** REPRINT ***', w));
   return out;
 }
