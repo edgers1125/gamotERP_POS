@@ -25,6 +25,7 @@
 //   readings            (v6) X / Z readings + reprints made here AND their signed ops for POST /pos/readings (NOT the outbox /
 //                       POST /pos/sync); one Z per business day per terminal, gapless z_counter
 //   z_reading_entries   (v6) which sale / refund each device Z reported, and as what (lib/bir-readings.ts roles)
+//   journal             (v7) rebuilt with kind EXPORT added (a completed "Export journal"); rows copied verbatim
 //   local_refunds.return_number / device_id  (v6) the refund's printed return number + the device that made it
 //   attendance_punches / attendance_cache  (v4) attendance kiosk mode: the signed punch queue (+ photo files on disk)
 //                       and the kiosk's cached config / employee list (src/attendance/, CLAUDE.md "Attendance kiosk mode")
@@ -371,6 +372,35 @@ export const MIGRATIONS: Migration[] = [
       'CREATE INDEX z_reading_entries_ref ON z_reading_entries (ref_client_uuid, role)',
       'ALTER TABLE local_refunds ADD COLUMN return_number TEXT',
       'ALTER TABLE local_refunds ADD COLUMN device_id INTEGER',
+    ],
+  },
+  {
+    // B7 "Export journal" (docs/claude/bir-readings.md "Journal export"): the journal's kind CHECK gains EXPORT. SQLite
+    // can't alter a CHECK, so the table is rebuilt with every row copied verbatim (seq, hashes and all — the chain is
+    // unchanged). DROP TABLE removes the append-only triggers first (they never fire on a drop); they are re-created.
+    version: 7,
+    name: 'journal_export_kind',
+    statements: [
+      `CREATE TABLE journal_v7 (
+         seq             INTEGER PRIMARY KEY NOT NULL,
+         kind            TEXT NOT NULL CHECK (kind IN ('SALE', 'VOID', 'REFUND', 'DRAWER_OPEN', 'DRAWER_MOVEMENT', 'DRAWER_CLOSE',
+                                                       'X_READING', 'Z_READING', 'REPRINT', 'CLOCK_CHANGE', 'EXPORT')),
+         created_at      TEXT NOT NULL,
+         ref_client_uuid TEXT,
+         body_json       TEXT NOT NULL,
+         printed_text    TEXT,
+         prev_hash       TEXT NOT NULL,
+         hash            TEXT NOT NULL UNIQUE
+       )`,
+      `INSERT INTO journal_v7 (seq, kind, created_at, ref_client_uuid, body_json, printed_text, prev_hash, hash)
+       SELECT seq, kind, created_at, ref_client_uuid, body_json, printed_text, prev_hash, hash FROM journal ORDER BY seq`,
+      'DROP TABLE journal',
+      'ALTER TABLE journal_v7 RENAME TO journal',
+      'CREATE INDEX journal_ref ON journal (ref_client_uuid)',
+      `CREATE TRIGGER journal_no_update BEFORE UPDATE ON journal
+       BEGIN SELECT RAISE(ABORT, 'The journal is append-only'); END`,
+      `CREATE TRIGGER journal_no_delete BEFORE DELETE ON journal
+       BEGIN SELECT RAISE(ABORT, 'The journal is append-only'); END`,
     ],
   },
 ];

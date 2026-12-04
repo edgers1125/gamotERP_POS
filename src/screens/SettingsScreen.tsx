@@ -1,5 +1,5 @@
 // Device facts (server, device id, attestation level, terminal, app version), manual Sync now / Refresh catalog, the
-// cashier's offline PIN, the receipt printer (ReceiptPrinterSettings), and — only once the server has REVOKED this device — "Re-enroll", which clears the
+// cashier's offline PIN, Journal export (JournalExportSettings + the 30-day reminder), the receipt printer (ReceiptPrinterSettings), and — only once the server has REVOKED this device — "Re-enroll", which clears the
 // enrollment and returns to the enrollment screen (the shell does the clearing: see App.tsx).
 import type { NativeStackScreenProps } from '@react-navigation/native-stack';
 import { useCallback, useEffect, useState } from 'react';
@@ -10,6 +10,8 @@ import type { PosBootstrap, PosCounters } from '@pos-api/contract';
 import type { RootStackParamList } from '../../App';
 import { isAttendanceOnlyTerminal, unsentPunchCount } from '../attendance/attendanceKiosk';
 import { cashierSession, useCashier } from '../auth/cashierSession';
+import { JournalExportReminder } from '../components/bir/JournalExportReminder';
+import { JournalExportSettings } from '../components/settings/JournalExportSettings';
 import { ReceiptPrinterSettings } from '../components/settings/ReceiptPrinterSettings';
 import { Group, Line } from '../components/settings/SettingsGroup';
 import { errorMessage, formatDateTime } from '../components/shell/format';
@@ -122,6 +124,7 @@ export function SettingsScreen({ onReEnroll }: Props) {
   return (
     <Screen title="Settings">
       {message ? <Banner kind={message.kind} message={message.text} style={styles.gap} /> : null}
+      <JournalExportReminder hidden={attendanceOnly} style={styles.gap} />
       {status.revoked ? (
         <Banner
           kind="danger"
@@ -236,6 +239,8 @@ export function SettingsScreen({ onReEnroll }: Props) {
           </Group>
           )}
           {/* The receipt printer (a device setting — docs/claude/printer.md); no receipts on an attendance-only tablet. */}
+          {/* B7 Journal export (docs/claude/bir-readings.md) — works on a revoked tablet too (rule 6). */}
+          {attendanceOnly ? null : <JournalExportSettings />}
           {attendanceOnly ? null : <ReceiptPrinterSettings terminalName={terminal ? `${terminal.name} (${terminal.code})` : null} />}
           {status.revoked ? (
             <Button title="Re-enroll this device" variant="danger" onPress={() => void confirmReEnroll()} loading={busy === 'reenroll'} />

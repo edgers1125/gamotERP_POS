@@ -1,0 +1,21 @@
+// Local Expo module: B7 "Export journal" (docs/claude/bir-readings.md "Journal export") — Storage Access Framework
+// "save as" (ACTION_CREATE_DOCUMENT) and the GERPJX1 encrypted file writer (PBKDF2-HMAC-SHA256 + chunked AES-256-GCM).
+// Platform APIs only — no dependencies.
+plugins {
+  id 'com.android.library'
+  id 'expo-module-gradle-plugin'
+}
+
+group = 'com.medsource.gamoterp.posexport'
+version = '0.1.0'
+
+android {
+  namespace "com.medsource.gamoterp.posexport"
+  defaultConfig {
+    versionCode 1
+    versionName "0.1.0"
+  }
+  lintOptions {
+    abortOnError false
+  }
+}

@@ -22,6 +22,8 @@ export const JOURNAL_KINDS = [
   'Z_READING',
   'REPRINT',
   'CLOCK_CHANGE',
+  // B7 (schema v7): a completed "Export journal" — period, entry range, first / last hash, file sha256 (never the passphrase).
+  'EXPORT',
 ] as const;
 export type JournalKind = (typeof JOURNAL_KINDS)[number];
 

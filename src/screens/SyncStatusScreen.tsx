@@ -19,6 +19,7 @@ import { businessDate } from '@shared/business-day';
 
 import type { RootStackParamList } from '../../App';
 import { isAttendanceOnlyTerminal } from '../attendance/attendanceKiosk';
+import { JournalExportReminder } from '../components/bir/JournalExportReminder';
 import { readingQueueSummary } from '../components/bir/readingQueue';
 import { errorMessage, formatAge, formatDateTime, shiftDate } from '../components/shell/format';
 import type { LocalSale } from '../contracts';
@@ -132,6 +133,7 @@ export function SyncStatusScreen(_props: Props) {
       actions={<Button title="Check in now" compact onPress={syncNow} loading={syncing || status.syncing} disabled={!status.online} />}
     >
       {error ? <Banner kind="danger" message={error} style={styles.gap} /> : null}
+      <JournalExportReminder hidden={attendanceOnly} style={styles.gap} />
       <Group title="Check-in">
         <Line label="Connection" value={status.online ? 'Online' : 'Offline'} color={status.online ? c.success : c.warning} />
         <Line

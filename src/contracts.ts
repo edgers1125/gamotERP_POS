@@ -28,6 +28,7 @@ import type {
   PosRefundResponse,
   PosSaleRow,
   PosStockRow,
+  PosTerminalInfo,
   PosAttendanceEmployees,
   PosAttendanceKiosk,
   PosAttendancePunchPayload,
@@ -44,6 +45,7 @@ import type {
 
 import type { ClockChange, ClockSample } from './bir/clockChange';
 import type { JournalEntry, JournalKind } from './bir/journal';
+import type { ExportManifest, ExportOp, ExportReading, JournalRunInfo } from './bir/journalExport';
 import type {
   PosReadingOp,
   PosReadingPayload,
@@ -281,6 +283,21 @@ export interface LocalStore {
   applyReadingResults(results: PosReadingResult[]): Promise<void>;
   markReadingAttempt(clientUuids: string[], error: string | null): Promise<void>;
   readingQueueStatus(): Promise<ReadingQueueStatus>;
+  // B7 "Export journal" (docs/claude/bir-readings.md "Journal export"; src/bir/journalExportService.ts). Never
+  // selling-gated: works on a revoked / paused / locked tablet.
+  /** Pins what a period's export holds: the contiguous journal seq run of the Manila days from … to, the readings of
+   * the period and every not-yet-accepted op (ids / uuids as of now — so the manifest's counts stay exact). */
+  journalExportPlan(period: { from: string; to: string }): Promise<JournalExportPlan>;
+  /** The plan's journal entries, page by page (ascending seq). */
+  exportJournalPages(plan: JournalExportPlan): AsyncGenerator<JournalEntry[]>;
+  /** The plan's readings (with their signed ops) / unsynced outbox ops / unsynced reading ops, page by page. */
+  exportReadingPages(plan: JournalExportPlan): AsyncGenerator<ExportReading[]>;
+  exportOutboxPages(plan: JournalExportPlan): AsyncGenerator<ExportOp[]>;
+  exportReadingOpPages(plan: JournalExportPlan): AsyncGenerator<ExportOp[]>;
+  /** Journals a completed export (kind EXPORT) and remembers it for the 30-day reminder — one transaction. */
+  recordJournalExport(body: Record<string, unknown>, at: string, period: { from: string; to: string }): Promise<{ seq: number; hash: string }>;
+  /** Last export (time + period) and the journal's first entry time (the reminder's start when never exported). */
+  journalExportStatus(): Promise<JournalExportStatus>;
 }
 
 // ---- BIR readings (src/bir/, docs/claude/bir-readings.md) ----
@@ -341,6 +358,25 @@ export interface JournalVerifyResult {
   checked: number;
   head: { seq: number; hash: string } | null;
   problem: { seq: number; problem: string } | null;
+}
+/** What one export holds (localStore.journalExportPlan). */
+export interface JournalExportPlan {
+  period: { from: string; to: string };
+  run: JournalRunInfo;
+  head: { seq: number; hash: string } | null;
+  terminal: PosTerminalInfo;
+  deviceId: number;
+  bir: ExportManifest['bir'];
+  readingUuids: string[];
+  zCount: number;
+  /** outbox ids + status as of the plan (PENDING / REJECTED). */
+  outbox: { id: number; status: 'PENDING' | 'REJECTED' }[];
+  readingOps: { client_uuid: string; status: 'PENDING' | 'REJECTED' }[];
+}
+export interface JournalExportStatus {
+  lastExportAt: string | null;
+  lastPeriod: { from: string; to: string } | null;
+  firstEntryAt: string | null;
 }
 export interface ReadingQueueStatus {
   /** PENDING reading ops (incl. the waiting ones). */

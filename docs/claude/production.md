@@ -37,3 +37,11 @@ Core rules: ../../CLAUDE.md (read first). Paths are relative to the repo root (g
   compiled and tried on a real tablet + printer at release: run the manual checklist in docs/claude/printer.md "Device-only
   checks" on the shop's printer models (pairing, USB permission after a restart, LAN reconnect, wrapping on 58 mm, cut).
 - Check BIR POS accreditation (PTU per machine, e-journal) for offline selling with your accountant.
+- **Journal export (B7) — procedure for the company:** a manager exports each tablet's journal (Settings → Journal
+  export, their offline PIN, a passphrase ≥ 10 characters) **at least monthly** (the tablet reminds after 30 days) and
+  **at every device replacement / before re-enrolling or wiping** (a revoked tablet still exports). Save it to USB / SD /
+  Drive, keep copies OFF the tablet for the BIR retention period, and keep the passphrase with the company's records
+  (lost passphrase = unreadable file). Check a file in the office with `scripts/journal-export-decrypt.ts` (manifest,
+  decrypt, chain check) — docs/claude/bir-readings.md "Journal export". Device-only checks before release: the SAF
+  save-as on the shop tablets (USB stick, SD card, Drive), a large journal (months of sales), cancel mid-picker, and a
+  file from the tablet decrypting with the office tool (proves the Kotlin writer = the Node format).

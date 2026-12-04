@@ -152,6 +152,30 @@ export interface CashierSessionExtras {
   cancelPinChange(): void;
   /** Lockout status of one cashier's PIN on this device. */
   pinStatus(userId: number): Promise<{ lockedMs: number; attemptsLeft: number }>;
+  /** Checks a cashier's offline PIN WITHOUT changing who is signed in (manager gates, e.g. Export journal). Same
+   * verifier + lockout as unlockOffline (throws PinLockedError while locked). null = wrong PIN / no PIN here. */
+  verifyPin(userId: number, pin: string): Promise<{ userId: number; name: string; permissions: string[] } | null>;
+}
+
+/** The stored verifier when `pin` matches it; counts failures and locks after PIN_MAX_FAILURES (unlockOffline,
+ * verifyPin). Throws PinLockedError while locked. */
+async function checkPinWithLockout(userId: number, pin: string) {
+  const lock = await activeLockout(userId);
+  if (lock.remainingMs > 0) throw new PinLockedError(lock.remainingMs);
+  const stored = await localStore.getPinVerifier(userId);
+  const ok = !!stored && /^\d{4,6}$/.test(pin) && (await checkVerifier(pin, stored.verifier));
+  if (!ok || !stored) {
+    const failures = lock.failures + 1;
+    if (failures >= PIN_MAX_FAILURES) {
+      const now = Date.now();
+      await writeLockout(userId, { failures, lockedAt: now, lockedUntil: now + PIN_LOCKOUT_MS });
+    } else {
+      await writeLockout(userId, { failures, lockedAt: null, lockedUntil: null });
+    }
+    return null;
+  }
+  await writeLockout(userId, { failures: 0, lockedAt: null, lockedUntil: null }).catch(() => undefined);
+  return stored;
 }
 
 function tokenValid(): boolean {
@@ -224,21 +248,8 @@ export const cashierSession: CashierSessionStore & CashierSessionExtras = {
   },
 
   async unlockOffline(userId, pin) {
-    const lock = await activeLockout(userId);
-    if (lock.remainingMs > 0) throw new PinLockedError(lock.remainingMs);
-    const stored = await localStore.getPinVerifier(userId);
-    const ok = !!stored && /^\d{4,6}$/.test(pin) && (await checkVerifier(pin, stored.verifier));
-    if (!ok) {
-      const failures = lock.failures + 1;
-      if (failures >= PIN_MAX_FAILURES) {
-        const now = Date.now();
-        await writeLockout(userId, { failures, lockedAt: now, lockedUntil: now + PIN_LOCKOUT_MS });
-      } else {
-        await writeLockout(userId, { failures, lockedAt: null, lockedUntil: null });
-      }
-      return false;
-    }
-    await writeLockout(userId, { failures: 0, lockedAt: null, lockedUntil: null }).catch(() => undefined);
+    const stored = await checkPinWithLockout(userId, pin);
+    if (!stored) return false;
     const { locked } = useCashier.getState();
     if (locked && locked.cashier.userId === userId && locked.tokenExpiresAt !== null && Date.now() < locked.tokenExpiresAt) {
       // The same cashier unlocking a till they locked: resume their online session.
@@ -260,6 +271,11 @@ export const cashierSession: CashierSessionStore & CashierSessionExtras = {
       pinChangeOptional: false,
     });
     return true;
+  },
+
+  async verifyPin(userId, pin) {
+    const stored = await checkPinWithLockout(userId, pin);
+    return stored ? { userId: stored.userId, name: stored.name, permissions: stored.permissions } : null;
   },
 
   async pinStatus(userId) {

@@ -18,7 +18,13 @@ receipt carries one.
 | `src/bir/readingText.ts` | PURE: `readingTextLines` (the printed X / Z = the journaled `printed_text`), `reprintTextLines` |
 | `src/bir/readingContract.ts` | The v1 contract types below (`PosReadingOp`, payloads, results) + `lastZOf` (lenient bootstrap `terminal.bir.last_z`). Delete once W1 puts them in `@pos-api/contract` |
 | `src/bir/clockChange.ts` / `clockWatch.ts` | §B8: pure set-clock / time-zone detection (wall vs monotonic, 5 min) / the runtime check the sync engine calls each cycle |
-| `src/db/schema.ts` v6 | tables `journal` (append-only: UPDATE / DELETE triggers), `readings` (X / Z / reprints = their signed op queue), `z_reading_entries`; `local_refunds.return_number` / `device_id` |
+| `src/db/schema.ts` v6 / v7 | v6: tables `journal` (append-only: UPDATE / DELETE triggers), `readings` (X / Z / reprints = their signed op queue), `z_reading_entries`; `local_refunds.return_number` / `device_id`. v7: `journal` rebuilt (rows copied verbatim, triggers re-created) so `kind` accepts `EXPORT` |
+| `src/bir/journalExport.ts` | B7 PURE: period / passphrase rules, `quickPeriods`, Manila day bounds, `buildExportManifest`, `exportDocumentChunks` (the document streamed as JSON text), `exportJournalBody` (EXPORT entry), `exportReminder` (30 days), `verifyExportDocument` |
+| `src/bir/journalExportService.ts` | B7 app side: the manager gate (`exportApprovers`, `verifyExportApprover`), `runJournalExport` (plan → SAF save-as → native writer page by page → EXPORT entry), `journalExportReminderText` |
+| `modules/pos-export/` | Local Expo module (Kotlin, no deps): `createDocument` (SAF ACTION_CREATE_DOCUMENT via `OnActivityResult`), GERPJX1 writer `beginEncryptedFile` / `writeText` / `finish` (bytes + file sha256) / `abort` (deletes the partial file) |
+| `src/components/settings/JournalExportSettings.tsx` | Settings → "Journal export" group (period chips / From–To, approver chips + PIN, passphrase ×2, Export, last export); hidden on attendance-only tablets |
+| `src/components/bir/JournalExportReminder.tsx` | The 30-day reminder banner on Settings + Check-in (hidden on attendance-only tablets) |
+| `scripts/journalExportFormat.ts` / `journal-export-decrypt.ts` / `journal-export-selftest.ts` | The GERPJX1 format in Node (twin of the Kotlin writer) / the office decrypt + verify tool / the self-test (59 checks) |
 | `src/db/localStore.ts` | `appendJournal` (inside the caller's transaction) + journaling in `recordSale` / `recordVoid` / drawer ops / `recordLocalRefund`; readings API (see "Screen API"); `readZState` (previous Z, closed-through day, server-reported floor from meta `bir_server_reported_through:<terminalId>`); `recordReading` builds + stores in ONE `withDb` scope under `counterLock`; reading op queue |
 | `src/sync/syncEngine.ts` | `pushReadings` (POST /pos/readings after the outbox), `SyncStatus.readings`, `checkClockChange` per cycle |
 | `src/api/client.ts` | `api.readings(ops)` |
@@ -83,6 +89,47 @@ receipt carries one.
   `listJournal({ beforeSeq?, limit?, kind? })` for a journal viewer.
 - Check-in screen: `useSyncStatus((s) => s.readings)` → `{ pending, waiting, rejected, lastError, serverNotReady,
   nextTryAt }` — e.g. "Readings: 2 waiting to send (server not ready — next try 14:05)".
+
+## Journal export (B7, `pos-offline-unlimited.md` §B 7)
+
+- **Where / who:** Settings → "Journal export" (not on attendance-only tablets). Never selling-gated (rule 6): works
+  revoked, paused, update-required, license-locked, offline. **Gate:** a manager picked from the people with an offline
+  PIN on THIS tablet who hold `materialissuance.void` (sign-in permission snapshot) or are in the cached VOID approver
+  list, confirmed with their offline PIN (`cashierSession.verifyPin` — same verifier + 5-try lockout as unlock, does
+  NOT change who is signed in). Works offline. No new permission code (owner to confirm).
+- **What:** for Manila business days from … to: the CONTIGUOUS journal seq run from the first to the last entry created
+  in the period (so the chain is checkable from `first_prev_hash`), the period's X / Z / reprints with their signed ops
+  (a Z's JWS over a payload naming the chain head = the signed checkpoint), and EVERY op not yet accepted (outbox
+  PENDING / REJECTED + reading ops PENDING / REJECTED, any date). `journalExportPlan` pins seq range / ids first, so the
+  manifest counts are exact even while sales continue; pages of 200 are streamed to the native writer.
+- **After the file is complete:** one `EXPORT` journal entry (period, seq range, first / last hash, counts, file bytes +
+  sha256 — never the passphrase) + meta `journal_last_export` `{ at, period }`, in one transaction. A cancelled / failed
+  export leaves no entry and deletes the partial file. **Reminder:** 30 days since the last export (never exported →
+  since the journal's first entry): warning banner on Settings + Check-in; never blocks.
+- **Passphrase:** ≥ 10 characters, typed twice, no leading / trailing space; passed only to the native key derivation;
+  never stored, never logged; the PIN and passphrase fields clear after every attempt.
+- **Office tool:** `tsx --tsconfig ./tsconfig.json scripts/journal-export-decrypt.ts <file> [--out x.json] [--manifest-only]`
+  (passphrase from `GERPJX_PASSPHRASE` or typed) — prints the manifest, decrypts, verifies the chain against it.
+
+### File format GERPJX1 (`*.gerpjx`; the Kotlin writer and `scripts/journalExportFormat.ts` must match byte for byte)
+
+| Offset | Bytes | Field (integers unsigned big-endian) |
+|---|---|---|
+| 0 | 7 | magic `GERPJX1` (ASCII) |
+| 7 | 1 | version = 1 |
+| 8 | 4 | PBKDF2 iterations (210 000) |
+| 12 | 16 | salt (random) |
+| 28 | 12 | iv (random) |
+| 40 | 4 | chunk size = max plaintext bytes per chunk (65 536) |
+| 44 | 4 | manifest length N |
+| 48 | N | manifest JSON, UTF-8, **plaintext** (terminal, company / branch, device, MIN / serial / PTU / TIN, period, entry count, first / last hash, head, counts, exported by) |
+| 48+N | … | chunks: `u32 L` then L bytes = AES-256-GCM ciphertext ‖ 16-byte tag (L = plaintext + 16) |
+
+Key = PBKDF2-HMAC-SHA256(UTF-8 passphrase, salt, iterations, 32 bytes) (Kotlin computes it with `Mac` so the encoding is
+UTF-8 on every Android version). Chunk i (from 0): nonce = iv with its last 4 bytes XOR i; AAD = SHA-256(bytes 0 … 48+N)
+‖ u32 i ‖ u8 final (1 on the last chunk only). So the plaintext manifest is authenticated, and a changed, reordered,
+truncated or extended file fails; the last chunk may be empty. The decrypted body = JSON `{ manifest, journal[],
+readings[], unsynced: { outbox[], readings[] } }` (`src/bir/journalExport.ts` header comment).
 
 ## Reading sync contract (v1, 2026-12-05) — for the server builder (W1)
 

@@ -67,9 +67,11 @@ import {
   type LocalEntryRole,
   type ZBodyDraft,
 } from '../bir/readings';
+import { manilaDayEndIso, manilaDayStartIso, type ExportOp, type ExportReading } from '../bir/journalExport';
 import { readingTextLines, reprintTextLines } from '../bir/readingText';
 import type {
   EnrollmentState,
+  JournalExportPlan,
   LocalReadingRow,
   LocalSale,
   LocalStore,
@@ -143,6 +145,10 @@ const META_CLOCK_SAMPLE = 'clock_sample';
 // BIR readings: per terminal (`<prefix><terminalId>`), the highest business day a SERVER Z reported, as applied by a
 // device Z (YYYY-MM-DD; max-only, written in that Z's transaction) — `resolvePreviousZ` storedFloor.
 const META_SERVER_REPORTED_THROUGH = 'bir_server_reported_through:';
+// B7 "Export journal": the last completed export (JSON { at, period }) — the 30-day reminder (Settings + Check-in).
+const META_LAST_JOURNAL_EXPORT = 'journal_last_export';
+// Rows per page when streaming an export (never the whole journal in memory at once).
+const EXPORT_PAGE = 200;
 
 type SyncState = LocalSale['sync_status'];
 
@@ -2164,6 +2170,173 @@ export const localStore: LocalStore & LocalStoreExtras = {
       )[0];
       const n = (v: Row[string] | undefined) => (v === null || v === undefined ? 0 : num(v));
       return { pending: n(c?.pending), waiting: n(c?.waiting), rejected: n(c?.rejected), lastError: e ? strOrNull(e.last_error) : null };
+    });
+  },
+
+  // ---------------------------------------------------------------- B7 journal export (docs/claude/bir-readings.md)
+
+  journalExportPlan(period) {
+    const start = manilaDayStartIso(period.from);
+    const end = manilaDayEndIso(period.to);
+    return withDb(async (conn) => {
+      const enrollment = await readEnrollment(conn);
+      const terminal = await readTerminal(conn);
+      if (!enrollment || !terminal) throw new Error('This device is not enrolled.');
+      // The CONTIGUOUS seq run from the first to the last entry made in the period (an entry stamped out of order by a
+      // clock change inside the run is included), so the file's chain is checkable end to end.
+      const range = rows(
+        await conn.execute('SELECT MIN(seq) AS lo, MAX(seq) AS hi FROM journal WHERE created_at >= ? AND created_at < ?', [start, end]),
+      )[0];
+      const lo = range && range.lo !== null && range.lo !== undefined ? num(range.lo) : null;
+      const hi = range && range.hi !== null && range.hi !== undefined ? num(range.hi) : null;
+      let run: JournalExportPlan['run'] = { count: 0, first: null, last: null };
+      if (lo !== null && hi !== null) {
+        const f = rows(await conn.execute('SELECT seq, prev_hash, hash FROM journal WHERE seq = ?', [lo]))[0]!;
+        const l = rows(await conn.execute('SELECT seq, hash FROM journal WHERE seq = ?', [hi]))[0]!;
+        run = {
+          count: hi - lo + 1,
+          first: { seq: num(f.seq), prev_hash: str(f.prev_hash), hash: str(f.hash) },
+          last: { seq: num(l.seq), hash: str(l.hash) },
+        };
+      }
+      const h = rows(await conn.execute('SELECT seq, hash FROM journal ORDER BY seq DESC LIMIT 1'))[0];
+      const readingsOf = rows(
+        await conn.execute(
+          `SELECT client_uuid, type FROM readings
+            WHERE (business_date >= ? AND business_date <= ?) OR (business_date IS NULL AND created_at >= ? AND created_at < ?)
+            ORDER BY rowid`,
+          [period.from, period.to, start, end],
+        ),
+      );
+      const outbox = rows(await conn.execute(`SELECT id, status FROM outbox WHERE status IN ('PENDING', 'REJECTED') ORDER BY id`)).map((r) => ({
+        id: num(r.id),
+        status: str(r.status) as 'PENDING' | 'REJECTED',
+      }));
+      const readingOps = rows(
+        await conn.execute(`SELECT client_uuid, status FROM readings WHERE status IN ('PENDING', 'REJECTED') ORDER BY rowid`),
+      ).map((r) => ({ client_uuid: str(r.client_uuid), status: str(r.status) as 'PENDING' | 'REJECTED' }));
+      const header = readingHeaderOf(await readBootstrap(conn), terminal);
+      return {
+        period: { from: period.from, to: period.to },
+        run,
+        head: h ? { seq: num(h.seq), hash: str(h.hash) } : null,
+        terminal,
+        deviceId: enrollment.device_id,
+        bir: { min: header.min, serial_number: header.serial_number, ptu_number: header.ptu_number, ptu_issued_at: header.ptu_issued_at, tin: header.tin },
+        readingUuids: readingsOf.map((r) => str(r.client_uuid)),
+        zCount: readingsOf.filter((r) => str(r.type) === 'Z_READING').length,
+        outbox,
+        readingOps,
+      } satisfies JournalExportPlan;
+    });
+  },
+
+  async *exportJournalPages(plan) {
+    if (!plan.run.first || !plan.run.last) return;
+    const last = plan.run.last.seq;
+    let after = plan.run.first.seq - 1;
+    // Page by page — the DB lock is released between pages, so selling never waits long.
+    while (after < last) {
+      const page = await withDb(async (conn) =>
+        rows(await conn.execute('SELECT * FROM journal WHERE seq > ? AND seq <= ? ORDER BY seq LIMIT ?', [after, last, EXPORT_PAGE])).map(
+          journalFromRow,
+        ),
+      );
+      if (!page.length) throw new Error(`Journal entry #${after + 1} is missing — run Verify journal.`);
+      yield page;
+      after = page[page.length - 1]!.seq;
+    }
+  },
+
+  async *exportReadingPages(plan) {
+    for (let i = 0; i < plan.readingUuids.length; i += EXPORT_PAGE) {
+      const ids = plan.readingUuids.slice(i, i + EXPORT_PAGE);
+      const page = await withDb(async (conn) =>
+        rows(await conn.execute(`SELECT * FROM readings WHERE client_uuid IN (${ids.map(() => '?').join(',')}) ORDER BY rowid`, ids)).map(
+          (r): ExportReading => ({
+            client_uuid: str(r.client_uuid),
+            type: str(r.type) as ExportReading['type'],
+            business_date: strOrNull(r.business_date),
+            z_counter: r.z_counter === null || r.z_counter === undefined ? null : num(r.z_counter),
+            created_at: str(r.created_at),
+            journal_seq: num(r.journal_seq),
+            status: str(r.status) as ExportReading['status'],
+            payload: json<unknown>(r.payload_json),
+            signature: str(r.signature),
+            result: jsonOrNull<unknown>(r.result_json),
+          }),
+        ),
+      );
+      yield page;
+    }
+  },
+
+  async *exportOutboxPages(plan) {
+    for (let i = 0; i < plan.outbox.length; i += EXPORT_PAGE) {
+      const part = plan.outbox.slice(i, i + EXPORT_PAGE);
+      const status = new Map(part.map((o) => [o.id, o.status]));
+      const page = await withDb(async (conn) =>
+        rows(await conn.execute(`SELECT * FROM outbox WHERE id IN (${part.map(() => '?').join(',')}) ORDER BY id`, part.map((o) => o.id))).map(
+          (r): ExportOp => ({
+            client_uuid: str(r.client_uuid),
+            type: str(r.type),
+            created_at: str(r.created_at),
+            // As of the plan (the op may have been accepted while the file was being written — it was unsynced then).
+            status: status.get(num(r.id)) ?? 'PENDING',
+            payload: json<unknown>(r.payload_json),
+            signature: str(r.signature),
+            last_error: strOrNull(r.last_error),
+          }),
+        ),
+      );
+      yield page;
+    }
+  },
+
+  async *exportReadingOpPages(plan) {
+    for (let i = 0; i < plan.readingOps.length; i += EXPORT_PAGE) {
+      const part = plan.readingOps.slice(i, i + EXPORT_PAGE);
+      const status = new Map(part.map((o) => [o.client_uuid, o.status]));
+      const page = await withDb(async (conn) =>
+        rows(
+          await conn.execute(
+            `SELECT * FROM readings WHERE client_uuid IN (${part.map(() => '?').join(',')}) ORDER BY rowid`,
+            part.map((o) => o.client_uuid),
+          ),
+        ).map(
+          (r): ExportOp => ({
+            client_uuid: str(r.client_uuid),
+            type: str(r.type),
+            created_at: str(r.created_at),
+            status: status.get(str(r.client_uuid)) ?? 'PENDING',
+            payload: json<unknown>(r.payload_json),
+            signature: str(r.signature),
+            last_error: strOrNull(r.last_error),
+          }),
+        ),
+      );
+      yield page;
+    }
+  },
+
+  async recordJournalExport(body, at, period) {
+    const out: { entry?: { seq: number; hash: string } } = {};
+    await withDb((conn) =>
+      conn.transaction(async (tx) => {
+        out.entry = await appendJournal(tx, { kind: 'EXPORT', createdAt: at, refClientUuid: null, body, printedText: null });
+        await tx.execute('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)', [META_LAST_JOURNAL_EXPORT, JSON.stringify({ at, period })]);
+      }),
+    );
+    emitLocalStoreEvent('changed');
+    return out.entry!;
+  },
+
+  journalExportStatus() {
+    return withDb(async (conn) => {
+      const raw = await readMeta(conn, META_LAST_JOURNAL_EXPORT);
+      const last = raw ? jsonOrNull<{ at: string; period: { from: string; to: string } }>(raw) : null;
+      const first = rows(await conn.execute('SELECT created_at FROM journal ORDER BY seq LIMIT 1'))[0];
+      return { lastExportAt: last?.at ?? null, lastPeriod: last?.period ?? null, firstEntryAt: first ? str(first.created_at) : null };
     });
   },
 };
