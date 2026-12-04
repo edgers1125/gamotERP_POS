@@ -54,9 +54,14 @@ import {
   readingBodyDraft,
   resolvePreviousZ,
   saleFiguresOf,
+  autoZClockProblem,
+  autoZDays,
+  zActivityDays,
   zBodyDraft,
+  zClosedThroughOf,
   zReadingProblem,
   type ComputedReading,
+  type ZTrigger,
   type ItemFlags,
   type PreviousZ,
   type ReadingBodyDraft,
@@ -75,9 +80,11 @@ import type {
   LocalReadingRow,
   LocalSale,
   LocalStore,
+  ReadingDays,
   ReadingKind,
   ReadingOptions,
   ReadingPreview,
+  RecordedReading,
 } from '../contracts';
 import { autoTime } from '../device/autoTime';
 import { stampClock } from '../device/clockStamp';
@@ -145,6 +152,9 @@ const META_CLOCK_SAMPLE = 'clock_sample';
 // BIR readings: per terminal (`<prefix><terminalId>`), the highest business day a SERVER Z reported, as applied by a
 // device Z (YYYY-MM-DD; max-only, written in that Z's transaction) — `resolvePreviousZ` storedFloor.
 const META_SERVER_REPORTED_THROUGH = 'bir_server_reported_through:';
+// BIR readings: the Zs recorded here whose FIRST print hasn't happened yet (JSON string[] of client_uuids) — added in
+// the Z's own transaction, removed by markReadingPrinted. The Readings tab shows them as "Z of <date> ready to print".
+const META_Z_UNPRINTED = 'bir_z_unprinted';
 // B7 "Export journal": the last completed export (JSON { at, period }) — the 30-day reminder (Settings + Check-in).
 const META_LAST_JOURNAL_EXPORT = 'journal_last_export';
 // Rows per page when streaming an export (never the whole journal in memory at once).
@@ -550,9 +560,73 @@ async function readZState(conn: Conn): Promise<{
   const server = lastZOf(bootstrap);
   const floor = await readMeta(conn, META_SERVER_REPORTED_THROUGH + terminal.id);
   const resolved = resolvePreviousZ(device, server, floor && /^\d{4}-\d{2}-\d{2}$/.test(floor) ? floor : null);
-  const dates = [device?.business_date, server?.business_date].filter((d): d is string => !!d).sort();
-  return { terminal, ...resolved, zClosedThrough: dates[dates.length - 1] ?? null };
+  // Selling is refused only after a MANUAL device Z (or a server Z) of the day — never after an AUTO_MIDNIGHT Z. The
+  // payload is canonical JSON (no whitespace; quotes inside string values are escaped), so this marker only matches
+  // the trigger key itself.
+  const manual = rows(
+    await conn.execute(
+      `SELECT MAX(business_date) AS d FROM readings
+        WHERE type = 'Z_READING' AND pos_terminal_id = ? AND instr(payload_json, '"trigger":"AUTO_MIDNIGHT"') = 0`,
+      [terminal.id],
+    ),
+  )[0];
+  const manualDay = manual ? strOrNull(manual.d) : null;
+  return {
+    terminal,
+    ...resolved,
+    zClosedThrough: zClosedThroughOf(manualDay ? [{ business_date: manualDay, trigger: 'MANUAL' }] : [], server?.business_date ?? null),
+  };
 }
+
+/** The unprinted-Z list (META_Z_UNPRINTED). */
+async function readUnprintedZ(conn: TxLike): Promise<string[]> {
+  const r = rows(await conn.execute('SELECT value FROM meta WHERE key = ?', [META_Z_UNPRINTED]))[0];
+  const list = r ? jsonOrNull<unknown>(r.value) : null;
+  return Array.isArray(list) ? list.filter((x): x is string => typeof x === 'string') : [];
+}
+
+/** Activity days for the automatic Z — light candidates (no payloads priced). */
+async function readActivityDays(conn: Conn, z: { previousZ: PreviousZ | null; serverReportedThrough: string | null }): Promise<string[]> {
+  const enrollment = await readEnrollment(conn);
+  if (!enrollment) return [];
+  const saleRows = rows(
+    await conn.execute(
+      `SELECT * FROM (
+         SELECT s.sold_at, s.voided_at, s.void_sync_status,
+                (SELECT e.role FROM z_reading_entries e
+                  WHERE e.ref_client_uuid = s.client_uuid AND e.role IN ('SALE', 'VOIDED_SALE', 'OPENING', 'OPENING_VOIDED') LIMIT 1) AS reported_as,
+                (SELECT COUNT(*) FROM z_reading_entries e
+                  WHERE e.ref_client_uuid = s.client_uuid AND e.role IN ('VOIDED_SALE', 'LATE_VOID', 'OPENING_VOIDED')) AS void_reported
+           FROM sales s
+          WHERE s.device_id = ? AND s.sync_status <> 'REJECTED'
+       ) WHERE reported_as IS NULL OR (voided_at IS NOT NULL AND void_reported = 0)`,
+      [enrollment.device_id],
+    ),
+  );
+  const refundRows = rows(
+    await conn.execute(
+      `SELECT r.refunded_at FROM local_refunds r
+        WHERE (r.device_id IS NULL OR r.device_id = ?)
+          AND NOT EXISTS (SELECT 1 FROM z_reading_entries e WHERE e.ref_client_uuid = r.client_uuid)`,
+      [enrollment.device_id],
+    ),
+  );
+  return zActivityDays({
+    previousZ: z.previousZ,
+    serverReportedThrough: z.serverReportedThrough,
+    sales: saleRows.map((r) => ({
+      sold_at: str(r.sold_at),
+      voided_at: strOrNull(r.voided_at) !== null && strOrNull(r.void_sync_status) !== 'REJECTED' ? str(r.voided_at) : null,
+      reported_as: strOrNull(r.reported_as) as LocalEntryRole | null,
+      void_reported: num(r.void_reported) > 0,
+    })),
+    refunds: refundRows.map((r) => ({ refunded_at: str(r.refunded_at), reported: false })),
+  });
+}
+
+/** Why the automatic Z is waiting (null = it isn't) — set by runAutoZ, shown on the Readings tab. In memory: every
+ * start re-runs it. */
+let autoZPostponed: string | null = null;
 
 /** Item flags for pricing a stored sale: its receipt snapshot, else the cached catalog, else VATable / not eligible. */
 async function itemFlagsFor(conn: Conn, saleRows: Row[]): Promise<(receiptJson: unknown) => ItemFlags> {
@@ -701,6 +775,7 @@ async function buildReading(
   kind: ReadingKind,
   opts: ReadingOptions,
   stamp: { at: Date; clock?: PosZReadingPayload['clock'] },
+  trigger: ZTrigger = 'MANUAL',
 ): Promise<BuiltReading> {
   const now = stamp.at;
   const today = businessDate(now);
@@ -723,15 +798,87 @@ async function buildReading(
     userId: opts.userId,
     header: readingHeaderOf(bootstrap, terminal),
   });
-  const draft = kind === 'Z' ? zBodyDraft(computed, body) : body;
+  const draft = kind === 'Z' ? zBodyDraft(computed, body, { trigger, approvedByUserId: opts.approvedByUserId ?? null }) : body;
   const methods = new Map((await readKnownMethods(conn)).map((m) => [m.id, m.name]));
   const lines = readingTextLines(draft, {
     widthChars: opts.widthChars,
     methodName: (id) => methods.get(id) ?? `Method #${id}`,
     terminalName: terminal.name,
+    approverName: opts.approverName ?? null,
   });
   const problem = kind === 'Z' ? zReadingProblem(computed, today) : null;
   return { kind, computed, draft, lines, problem, terminal, deviceId, reportedThrough: input.serverReportedThrough };
+}
+
+/**
+ * Stores a built reading: journal entry + signed op (+ for a Z: its reported documents, the server-reported floor and
+ * the unprinted mark) in ONE transaction. Call inside the same withDb scope as buildReading, under counterLock.
+ */
+async function storeReading(conn: Conn, b: BuiltReading, createdAt: string): Promise<{ clientUuid: string; payload: PosXReadingPayload | PosZReadingPayload }> {
+  if (b.problem) throw new Error(b.problem);
+  const kind = b.kind;
+  const type = kind === 'Z' ? 'Z_READING' : 'X_READING';
+  const clientUuid = Crypto.randomUUID();
+  const printedText = b.lines.join('\n');
+  let payload: PosXReadingPayload | PosZReadingPayload | null = null;
+  await conn.transaction(async (tx) => {
+    if (kind === 'Z') {
+      // Re-checked inside the transaction (the unique indexes would refuse it too).
+      const last = await readDeviceLastZ(tx, b.terminal.id);
+      const draftZ = b.draft as ZBodyDraft;
+      if (last && (last.business_date >= draftZ.business_date || last.z_counter >= draftZ.z_counter)) {
+        throw new Error(`Business day ${last.business_date} already has Z-reading #${last.z_counter} — preview again.`);
+      }
+    }
+    const high = rows(await tx.execute('SELECT COALESCE(MAX(id), 0) AS id FROM outbox'))[0];
+    const journal = await appendJournal(tx, { kind: type, createdAt, refClientUuid: clientUuid, body: b.draft, printedText });
+    const full = { ...b.draft, printed_text: printedText, journal } as PosXReadingPayload | PosZReadingPayload;
+    const payloadJson = canonicalJson(full);
+    // The Z's signature over the payload that names the chain head = the journal checkpoint signed by the device key.
+    const signature = await jose.signOpPayload(full);
+    const z = kind === 'Z' ? (full as PosZReadingPayload) : null;
+    await tx.execute(
+      `INSERT INTO readings (client_uuid, type, pos_terminal_id, device_id, business_date, z_counter, new_grand_total,
+                             journal_seq, outbox_high_id, created_at, payload_json, signature, status)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING')`,
+      [
+        clientUuid,
+        type,
+        b.terminal.id,
+        b.deviceId,
+        full.business_date,
+        z ? z.z_counter : null,
+        z ? z.new_grand_total : null,
+        journal.seq,
+        high ? num(high.id) : 0,
+        createdAt,
+        payloadJson,
+        signature,
+      ],
+    );
+    if (z) {
+      for (const e of b.computed.localEntries) {
+        await tx.execute(
+          'INSERT OR IGNORE INTO z_reading_entries (z_client_uuid, ref_client_uuid, role, sale_date) VALUES (?, ?, ?, ?)',
+          [clientUuid, e.client_uuid, e.role, e.sale_date],
+        );
+      }
+      // Keep the server-reported floor this Z was computed with (max-only), so the next device Z — when the
+      // bootstrap last_z is no longer ahead — still treats those days as reported (resolvePreviousZ).
+      const srt = b.reportedThrough;
+      if (srt !== null) {
+        const key = META_SERVER_REPORTED_THROUGH + b.terminal.id;
+        const cur = rows(await tx.execute('SELECT value FROM meta WHERE key = ?', [key]))[0];
+        const next = maxDay(cur ? strOrNull(cur.value) : null, srt);
+        await tx.execute('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)', [key, next]);
+      }
+      // Not printed yet — until markReadingPrinted (the Readings tab offers its first print).
+      const unprinted = await readUnprintedZ(tx);
+      await tx.execute('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)', [META_Z_UNPRINTED, JSON.stringify([...unprinted, clientUuid])]);
+    }
+    payload = JSON.parse(payloadJson) as PosXReadingPayload | PosZReadingPayload;
+  });
+  return { clientUuid, payload: payload! };
 }
 
 // ---- catalog item cache (in memory, rebuilt from SQL on demand) ----------------------------------------------------
@@ -1845,9 +1992,74 @@ export const localStore: LocalStore & LocalStoreExtras = {
     const today = businessDate((await stampClock()).at);
     return withDb(async (conn) => {
       const z = await readZState(conn);
-      if (!z.terminal) return { today, openDays: [], lastZ: null, zClosedThrough: null };
+      if (!z.terminal) return { today, openDays: [], lastZ: null, zClosedThrough: null, unprintedZ: [], autoZPostponed };
       const { input } = await readReadingInput(conn, today, new Date());
-      return { today, openDays: openReadingDays(input, today), lastZ: z.previousZ, zClosedThrough: z.zClosedThrough };
+      const ids = await readUnprintedZ(conn);
+      const unprintedZ: ReadingDays['unprintedZ'] = [];
+      for (const id of ids) {
+        const r = rows(await conn.execute(`SELECT client_uuid, business_date, z_counter, payload_json FROM readings WHERE client_uuid = ? AND type = 'Z_READING'`, [id]))[0];
+        if (!r) continue;
+        unprintedZ.push({
+          client_uuid: str(r.client_uuid),
+          business_date: str(r.business_date),
+          z_counter: num(r.z_counter),
+          lines: (json<{ printed_text?: string }>(r.payload_json).printed_text ?? '').split('\n'),
+        });
+      }
+      return { today, openDays: openReadingDays(input, today), lastZ: z.previousZ, zClosedThrough: z.zClosedThrough, unprintedZ, autoZPostponed };
+    });
+  },
+
+  async markReadingPrinted(clientUuid) {
+    await withDb(async (conn) => {
+      await conn.transaction(async (tx) => {
+        const list = await readUnprintedZ(tx);
+        if (!list.includes(clientUuid)) return;
+        await tx.execute('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)', [META_Z_UNPRINTED, JSON.stringify(list.filter((x) => x !== clientUuid))]);
+      });
+    });
+    emitLocalStoreEvent('changed');
+  },
+
+  runAutoZ(opts) {
+    // Under counterLock (like recordReading): no sale is numbered while a day is being closed; each Z is built and
+    // stored in ONE withDb scope. A sale stamped before midnight but recorded after the Z is a late entry of the next Z.
+    return counterLock.run(async () => {
+      const made: RecordedReading[] = [];
+      const stamp = await stampClock();
+      const clockProblem = autoZClockProblem({ autoTimeKnown: stamp.clock !== undefined, autoTimeOn: stamp.clock?.auto_time === true, anchored: stamp.anchored });
+      const today = businessDate(stamp.at);
+      if (clockProblem) {
+        // Only worth saying when a past day is actually waiting (the clock can't be trusted, so judged loosely).
+        const waiting = await withDb(async (conn) => {
+          const z = await readZState(conn);
+          return z.terminal ? (await readActivityDays(conn, z)).some((d) => d < today) : false;
+        });
+        autoZPostponed = waiting ? clockProblem : null;
+        return { today, made, postponed: autoZPostponed };
+      }
+      let postponed: string | null = null;
+      for (let i = 0; i < 31; i++) {
+        const next = await withDb(async (conn) => {
+          const z = await readZState(conn);
+          if (!z.terminal) return null;
+          const day = autoZDays(await readActivityDays(conn, z), today, z.previousZ !== null)[0];
+          if (!day) return null;
+          const b = await buildReading(conn, 'Z', { businessDate: day, userId: null, widthChars: opts.widthChars }, stamp, 'AUTO_MIDNIGHT');
+          if (b.problem) return { problem: `Automatic Z-reading of ${day} is waiting: ${b.problem}` };
+          const stored = await storeReading(conn, b, stamp.at.toISOString());
+          return { reading: { client_uuid: stored.clientUuid, type: 'Z_READING' as const, payload: stored.payload, lines: b.lines, warnings: b.computed.warnings } };
+        });
+        if (!next) break;
+        if ('problem' in next) {
+          postponed = next.problem ?? null;
+          break;
+        }
+        made.push(next.reading);
+      }
+      autoZPostponed = postponed;
+      if (made.length) emitLocalStoreEvent('enqueued');
+      return { today, made, postponed };
     });
   },
 
@@ -1869,76 +2081,19 @@ export const localStore: LocalStore & LocalStoreExtras = {
   recordReading(kind, opts) {
     // Under counterLock: no sale is numbered between computing the reading and storing it. Build + insert also run in
     // ONE withDb scope (exclusive use of the connection), so no other write — e.g. recordLocalRefund, which doesn't take
-    // counterLock — can land between computing the reading and storing it.
+    // counterLock — can land between computing the reading and storing it. A Z made here is MANUAL (Print Z): it needs
+    // the signed-in cashier AND the approving manager / owner (src/bir/zApproval.ts) — the automatic Z is runAutoZ.
     return counterLock.run(async () => {
       if (kind === 'Z' && opts.userId === null) throw new Error('A cashier must be signed in to print the Z-reading.');
+      if (kind === 'Z' && (opts.approvedByUserId ?? null) === null) throw new Error('A manager or owner must approve the Z-reading with their PIN.');
       const stamp = await stampClock();
       const type = kind === 'Z' ? 'Z_READING' : 'X_READING';
-      const clientUuid = Crypto.randomUUID();
-      const createdAt = stamp.at.toISOString();
-      let payload: PosXReadingPayload | PosZReadingPayload | null = null;
-      const b = await withDb(async (conn) => {
-        const b = await buildReading(conn, kind, opts, stamp);
-        if (b.problem) throw new Error(b.problem);
-        const printedText = b.lines.join('\n');
-        await conn.transaction(async (tx) => {
-          if (kind === 'Z') {
-            // Re-checked inside the transaction (the unique indexes would refuse it too).
-            const last = await readDeviceLastZ(tx, b.terminal.id);
-            const draftZ = b.draft as ZBodyDraft;
-            if (last && (last.business_date >= draftZ.business_date || last.z_counter >= draftZ.z_counter)) {
-              throw new Error(`Business day ${last.business_date} already has Z-reading #${last.z_counter} — preview again.`);
-            }
-          }
-          const high = rows(await tx.execute('SELECT COALESCE(MAX(id), 0) AS id FROM outbox'))[0];
-          const journal = await appendJournal(tx, { kind: type, createdAt, refClientUuid: clientUuid, body: b.draft, printedText });
-          const full = { ...b.draft, printed_text: printedText, journal } as PosXReadingPayload | PosZReadingPayload;
-          const payloadJson = canonicalJson(full);
-          // The Z's signature over the payload that names the chain head = the journal checkpoint signed by the device key.
-          const signature = await jose.signOpPayload(full);
-          const z = kind === 'Z' ? (full as PosZReadingPayload) : null;
-          await tx.execute(
-            `INSERT INTO readings (client_uuid, type, pos_terminal_id, device_id, business_date, z_counter, new_grand_total,
-                                   journal_seq, outbox_high_id, created_at, payload_json, signature, status)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING')`,
-            [
-              clientUuid,
-              type,
-              b.terminal.id,
-              b.deviceId,
-              full.business_date,
-              z ? z.z_counter : null,
-              z ? z.new_grand_total : null,
-              journal.seq,
-              high ? num(high.id) : 0,
-              createdAt,
-              payloadJson,
-              signature,
-            ],
-          );
-          if (z) {
-            for (const e of b.computed.localEntries) {
-              await tx.execute(
-                'INSERT OR IGNORE INTO z_reading_entries (z_client_uuid, ref_client_uuid, role, sale_date) VALUES (?, ?, ?, ?)',
-                [clientUuid, e.client_uuid, e.role, e.sale_date],
-              );
-            }
-            // Keep the server-reported floor this Z was computed with (max-only), so the next device Z — when the
-            // bootstrap last_z is no longer ahead — still treats those days as reported (resolvePreviousZ).
-            const srt = b.reportedThrough;
-            if (srt !== null) {
-              const key = META_SERVER_REPORTED_THROUGH + b.terminal.id;
-              const cur = rows(await tx.execute('SELECT value FROM meta WHERE key = ?', [key]))[0];
-              const next = maxDay(cur ? strOrNull(cur.value) : null, srt);
-              await tx.execute('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)', [key, next]);
-            }
-          }
-          payload = JSON.parse(payloadJson) as PosXReadingPayload | PosZReadingPayload;
-        });
-        return b;
+      const { b, stored } = await withDb(async (conn) => {
+        const b = await buildReading(conn, kind, opts, stamp, 'MANUAL');
+        return { b, stored: await storeReading(conn, b, stamp.at.toISOString()) };
       });
       emitLocalStoreEvent('enqueued');
-      return { client_uuid: clientUuid, type, payload: payload!, lines: b.lines, warnings: b.computed.warnings };
+      return { client_uuid: stored.clientUuid, type, payload: stored.payload, lines: b.lines, warnings: b.computed.warnings };
     });
   },
 
@@ -2064,6 +2219,27 @@ export const localStore: LocalStore & LocalStoreExtras = {
       const c = rows(await conn.execute('SELECT COUNT(*) AS n FROM journal'))[0];
       const h = rows(await conn.execute('SELECT seq, hash FROM journal ORDER BY seq DESC LIMIT 1'))[0];
       return { count: c ? num(c.n) : 0, head: h ? { seq: num(h.seq), hash: str(h.hash) } : null };
+    });
+  },
+
+  journalStats(sinceIso) {
+    // B6 storage check: the journal's size + growth. Bytes = UTF-8 bytes of body_json + printed_text (CAST AS BLOB).
+    return withDb(async (conn) => {
+      const all = rows(
+        await conn.execute(
+          `SELECT COUNT(*) AS n,
+                  COALESCE(SUM(length(CAST(body_json AS BLOB)) + COALESCE(length(CAST(printed_text AS BLOB)), 0)), 0) AS bytes,
+                  MIN(created_at) AS first_at
+             FROM journal`,
+        ),
+      )[0];
+      const recent = rows(await conn.execute('SELECT COUNT(*) AS n FROM journal WHERE created_at >= ?', [sinceIso]))[0];
+      return {
+        count: all ? num(all.n) : 0,
+        bytes: all ? num(all.bytes) : 0,
+        firstAt: all ? strOrNull(all.first_at) : null,
+        recentCount: recent ? num(recent.n) : 0,
+      };
     });
   },
 

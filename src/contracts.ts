@@ -256,6 +256,12 @@ export interface LocalStore {
    * documents it reported), BEFORE it prints. Throws with the preview's `problem` for a Z that can't be made. Returns
    * the lines to print (exactly the journaled `printed_text`). */
   recordReading(kind: ReadingKind, opts: ReadingOptions): Promise<RecordedReading>;
+  /** The automatic Z (trigger AUTO_MIDNIGHT, no person): closes every past business day with activity after the last
+   * Z, oldest first, by the trusted corrected clock — never today. Postponed (nothing made) while the clock can't be
+   * trusted. Under counterLock; never blocks selling. The caller prints `made` (src/bir/autoZ.ts). */
+  runAutoZ(opts: { widthChars: number }): Promise<AutoZResult>;
+  /** A Z's first print happened (removes it from `ReadingDays.unprintedZ`). Never journaled — not a reprint. */
+  markReadingPrinted(clientUuid: string): Promise<void>;
   /** Readings / reprints made here, newest first. */
   listReadings(opts?: { type?: LocalReadingRow['type']; businessDate?: string; limit?: number }): Promise<LocalReadingRow[]>;
   /** Journals a reprint + queues its REPRINT op. RECEIPT: `printedText` = the reprinted receipt's text (required). X /
@@ -273,6 +279,9 @@ export interface LocalStore {
   verifyJournal(): Promise<JournalVerifyResult>;
   /** Entry count + chain head. */
   journalSummary(): Promise<{ count: number; head: { seq: number; hash: string } | null }>;
+  /** B6 storage check: entry count, total bytes (body_json + printed_text, UTF-8), first entry time and the entries
+   * created at / after `sinceIso` (the last 30 days). */
+  journalStats(sinceIso: string): Promise<{ count: number; bytes: number; firstAt: string | null; recentCount: number }>;
   /** Journal entries, newest first (`beforeSeq` pages back). */
   listJournal(opts?: { beforeSeq?: number; limit?: number; kind?: JournalKind }): Promise<JournalEntry[]>;
   /** Clock watch (§B8): compares with the stored sample; a set clock / time-zone change → CLOCK_CHANGE journal entry. */
@@ -309,6 +318,11 @@ export interface ReadingOptions {
   userId: number | null;
   /** Printer width in characters (58 mm → 32, 80 mm → 48). */
   widthChars: number;
+  /** MANUAL Z: the manager / owner who approved it with their offline PIN (src/bir/zApproval.ts) — required by
+   * recordReading('Z'); sent as `approved_by_user_id`. */
+  approvedByUserId?: number | null;
+  /** Their name, printed under "Approved by". */
+  approverName?: string | null;
 }
 export interface ReadingDays {
   today: string;
@@ -316,8 +330,20 @@ export interface ReadingDays {
   openDays: string[];
   /** The latest Z (device's own, or the server's bootstrap last_z when newer). */
   lastZ: PreviousZ | null;
-  /** The last business day closed by a Z — selling is refused on it (and before). */
+  /** The last business day closed by a MANUAL Z (or a server Z) — selling is refused on it (and before). */
   zClosedThrough: string | null;
+  /** Zs recorded here that were never printed (auto-Z with no printer / a failed print), oldest first — "Z of <date>
+   * ready to print"; printing one is its FIRST print (not a reprint) → markReadingPrinted. */
+  unprintedZ: { client_uuid: string; business_date: string; z_counter: number; lines: string[] }[];
+  /** Why the automatic Z is waiting (clock not trusted, first Z refused …), or null. */
+  autoZPostponed: string | null;
+}
+export interface AutoZResult {
+  /** Today (Manila) by the corrected clock. */
+  today: string;
+  /** The automatic Zs just recorded, oldest first (not printed yet). */
+  made: RecordedReading[];
+  postponed: string | null;
 }
 export interface ReadingPreview {
   kind: ReadingKind;

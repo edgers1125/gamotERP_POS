@@ -13,11 +13,15 @@ import { serverClock } from './serverClock';
 export interface ClockStamp {
   at: Date;
   clock?: PosClockReport;
+  /** `at` comes from a server anchor / learned offset (false = raw device time — no server contact since a reboot).
+   * The automatic Z-reading trusts the clock only with this or Automatic date & time on (readings.ts autoZClockProblem). */
+  anchored: boolean;
 }
 
 export async function stampClock(): Promise<ClockStamp> {
   const [auto, t] = await Promise.all([autoTime.read(), serverClock.corrected()]);
   return {
+    anchored: t.offsetMs !== null,
     at: new Date(t.nowMs),
     clock: auto.known ? { auto_time: auto.autoTime, server_offset_ms: t.offsetMs, offset_measured_at: t.measuredAt } : undefined,
   };

@@ -406,6 +406,9 @@ export function computeReading(input: ReadingInput): ComputedReading {
         f.returns_amount += fig.grandTotal;
         addVat(fig, -1);
         netFromTotals -= fig.grandTotal;
+        // The refund's own payment lines = the server's rule (lib/record-sale.ts refund: the sale's tender lines, same
+        // methods, each its share negated — a POS refund is always the WHOLE sale, so each line negated in full); counted
+        // once per method per document, like the server's per-batch grouping in bir-readings.ts computeReading.
         addPayments(
           fig.payments.map((p) => ({ payment_method_id: p.payment_method_id, amount: -p.amount })),
           1,
@@ -574,15 +577,28 @@ export function readingBodyDraft(
   };
 }
 
-export function zBodyDraft(c: ComputedReading, body: ReadingBodyDraft): ZBodyDraft {
+/** How a Z was made (contract v1.1): AUTO_MIDNIGHT = the tablet closed a past business day by itself; MANUAL = a person
+ * pressed Print Z with a manager's / owner's approval. */
+export type ZTrigger = 'AUTO_MIDNIGHT' | 'MANUAL';
+
+export function zBodyDraft(
+  c: ComputedReading,
+  body: ReadingBodyDraft,
+  made: { trigger: ZTrigger; approvedByUserId: number | null } = { trigger: 'MANUAL', approvedByUserId: null },
+): ZBodyDraft {
+  const auto = made.trigger === 'AUTO_MIDNIGHT';
   return {
     ...body,
+    // An automatic Z is made by nobody.
+    generated_by_user_id: auto ? null : body.generated_by_user_id,
     z_counter: c.zCounter,
     reset_counter: 0,
     previous_grand_total: centsText(c.previousGrandTotal),
     new_grand_total: centsText(c.newGrandTotal),
     sales_for_the_day: centsText(c.newGrandTotal - c.previousGrandTotal),
     grand_total_basis: 'GROSS',
+    trigger: made.trigger,
+    approved_by_user_id: auto ? null : made.approvedByUserId,
   };
 }
 
@@ -610,13 +626,108 @@ export function zReadingProblem(
 }
 
 /**
- * Selling after a Z (server: lib/bir-readings.ts closedDayCheck REFUSE for web sales): a business day closed by a Z
- * takes no more sales on the tablet — after today's Z the till sells again on the next Manila business day. Voids are
- * NOT refused (CLAUDE.md rule 6): one made after its day's Z is reported as a LATE_VOID on the next Z.
+ * Selling after a Z (owner decision 2026-12-05): only a MANUAL Z (Print Z mid-day, manager-approved) of the sale's day
+ * — or a server Z of that day (bootstrap last_z: a person closed it on the web) — stops selling, for the rest of that
+ * Manila day; the till sells again at midnight. An AUTO_MIDNIGHT Z only ever closes a PAST day, so it never blocks
+ * (it isn't part of `zClosedThrough` — `zClosedThroughOf`). Voids are NOT refused (CLAUDE.md rule 6): one made after
+ * its day's Z is reported as a LATE_VOID on the next Z.
  */
 export function zClosedReason(zClosedThrough: string | null | undefined, saleDay: string): string | null {
   if (!zClosedThrough || saleDay > zClosedThrough) return null;
-  return `Business day ${saleDay} is closed — its Z-reading has been printed. Selling resumes on the next business day.`;
+  return `Business day ${saleDay} is closed by a Z-reading. Selling resumes at midnight.`;
+}
+
+/** The last business day on which selling is refused: the latest MANUAL device Z (absent trigger = MANUAL — Zs made
+ * before v1.1) or the server's last Z date, whichever is later. AUTO_MIDNIGHT Zs never count. */
+export function zClosedThroughOf(deviceZs: { business_date: string; trigger?: ZTrigger | null }[], serverLastZDate: string | null): string | null {
+  let out: string | null = serverLastZDate;
+  for (const z of deviceZs) if (z.trigger !== 'AUTO_MIDNIGHT') out = maxDay(out, z.business_date);
+  return out;
+}
+
+/** The confirm text of a manual Z (owner wording, 2026-12-05). */
+export function manualZConfirmText(day: string): string {
+  return `This closes ${day}. Selling stops for the rest of the day and resumes at midnight.`;
+}
+
+// ---- the automatic Z (owner decision 2026-12-05; server twin: backend lib/bir-auto-z.ts) ----------------------------
+
+/** The Manila business day after `day`. */
+export function nextBusinessDay(day: string): string {
+  return businessDate(endOfBusinessDay(day));
+}
+
+/** At most this many days are closed per run (server MAX_DAYS_PER_RUN). */
+export const AUTO_Z_MAX_DAYS_PER_RUN = 31;
+
+type ActivitySale = Pick<ReadingSale, 'sold_at' | 'voided_at' | 'reported_as' | 'void_reported'>;
+type ActivityRefund = Pick<ReadingRefund, 'refunded_at' | 'reported'>;
+
+/**
+ * Manila days with something a Z must report — an unreported sale / refund of that day, or an unreported void (made
+ * that day) of an already-reported sale — oldest first (server `activityDays` + `foldLateDays`). A late document
+ * (dated on / before the last Z's day) counts for the earliest later activity day, or — when there is none — for the
+ * day right after the last Z, so the next automatic Z reports it as a late entry. A day without activity gets no Z.
+ */
+export function zActivityDays(input: {
+  previousZ: PreviousZ | null;
+  serverReportedThrough: string | null;
+  sales: ActivitySale[];
+  refunds: ActivityRefund[];
+}): string[] {
+  const srt = input.serverReportedThrough;
+  const days = new Set<string>();
+  for (const s of input.sales) {
+    const soldDay = dayOf(s.sold_at);
+    const reported = (s.reported_as !== null && FIRST_REPORT_ROLES.includes(s.reported_as)) || (srt !== null && soldDay <= srt);
+    if (!reported) {
+      days.add(soldDay);
+      continue;
+    }
+    // Reported as a sale (not as a voided one): its void, when not reported yet, is a LATE_VOID of the void's day.
+    if (s.voided_at === null || s.void_reported || s.reported_as === 'VOIDED_SALE' || s.reported_as === 'OPENING_VOIDED') continue;
+    const voidDay = dayOf(s.voided_at);
+    if (srt !== null && voidDay <= srt) continue;
+    days.add(voidDay);
+  }
+  for (const r of input.refunds) {
+    const d = dayOf(r.refunded_at);
+    if (r.reported || (srt !== null && d <= srt)) continue;
+    days.add(d);
+  }
+  const sorted = [...days].sort();
+  const lastZ = input.previousZ?.business_date ?? null;
+  if (!lastZ) return sorted;
+  const later = sorted.filter((d) => d > lastZ);
+  if (later.length === sorted.length) return sorted;
+  return later.length ? later : [nextBusinessDay(lastZ)];
+}
+
+/**
+ * The days the automatic Z closes now, oldest first: activity days strictly BEFORE `today` (the Manila date of the
+ * trusted corrected clock — never today or a future day). No Z anywhere yet → ONE first Z, for the latest such day
+ * (everything earlier folds into its opening grand total, as the server's first automatic Z does).
+ */
+export function autoZDays(activityDays: string[], today: string, hasPreviousZ: boolean): string[] {
+  const due = activityDays.filter((d) => d < today);
+  if (!hasPreviousZ) return due.length ? [due[due.length - 1]!] : [];
+  return due.slice(0, AUTO_Z_MAX_DAYS_PER_RUN);
+}
+
+export const AUTO_Z_AUTO_TIME_OFF =
+  'Automatic Z-reading is waiting: Android "Automatic date & time" is off. Turn it on (Date & time settings) so the tablet can tell when the business day ended.';
+export const AUTO_Z_CLOCK_UNCHECKED =
+  "Automatic Z-reading is waiting: the tablet's clock hasn't been checked with the server since it restarted. It runs after the next check-in (or once Automatic date & time is on).";
+
+/**
+ * Can the corrected clock decide "the business day is over"? Not while Android's Automatic date & time is OFF (the
+ * clock may have been set — a clock set ahead must never close a day early), nor while nothing vouches for the clock:
+ * no monotonic server anchor (after a reboot, before the next contact) AND automatic time not known to be on.
+ */
+export function autoZClockProblem(c: { autoTimeKnown: boolean; autoTimeOn: boolean; anchored: boolean }): string | null {
+  if (c.autoTimeKnown && !c.autoTimeOn) return AUTO_Z_AUTO_TIME_OFF;
+  if (!c.anchored && !(c.autoTimeKnown && c.autoTimeOn)) return AUTO_Z_CLOCK_UNCHECKED;
+  return null;
 }
 
 /** Business days after the last Z (up to `today`) that have unreported sales or refunds, oldest first — the screen's
@@ -639,7 +750,11 @@ export function openReadingDays(input: Pick<ReadingInput, 'previousZ' | 'serverR
 }
 
 /**
- * Which Z is "previous": the device's own latest, or the server's (bootstrap last_z) when it has a higher counter.
+ * Which Z is "previous": the device's own latest, or the server's (bootstrap last_z) when it has a higher counter —
+ * or the SAME counter with a business date ≥ the device's but a different Z (W1 SERVER_Z_EXISTS: the server closed
+ * that day first while the tablet was offline; the server's Z stays the record, so the tablet's next Z continues after
+ * it — its counter + 1 and its grand total). The same Z echoed back (equal counter, date and grand total) stays the
+ * device's own (no server-reported floor from it).
  * `serverReportedThrough` = max(`storedFloor`, that server Z's date when it is the previous one). `storedFloor` = the
  * highest server-reported day a device Z was computed with (saved in that Z's transaction, max-only) — so after
  * server Z → device Z → device Z the server's days stay reported (never counted again as late entries), and a later
@@ -650,7 +765,14 @@ export function resolvePreviousZ(
   server: PreviousZ | null,
   storedFloor: string | null = null,
 ): { previousZ: PreviousZ | null; serverReportedThrough: string | null } {
-  if (server && (!device || server.z_counter > device.z_counter)) {
+  const serverWins =
+    !!server &&
+    (!device ||
+      server.z_counter > device.z_counter ||
+      (server.z_counter === device.z_counter &&
+        server.business_date >= device.business_date &&
+        (server.business_date !== device.business_date || toCentsText(server.new_grand_total) !== toCentsText(device.new_grand_total))));
+  if (server && serverWins) {
     return { previousZ: server, serverReportedThrough: maxDay(storedFloor, server.business_date) };
   }
   return { previousZ: device, serverReportedThrough: storedFloor };

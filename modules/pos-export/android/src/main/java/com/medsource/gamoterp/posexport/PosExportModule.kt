@@ -4,6 +4,7 @@ import android.app.Activity
 import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.net.Uri
+import android.os.StatFs
 import android.provider.DocumentsContract
 import expo.modules.kotlin.Promise
 import expo.modules.kotlin.exception.CodedException
@@ -227,6 +228,19 @@ class PosExportModule : Module() {
         deleteQuietly(writer.uri)
       }
       Unit
+    }
+
+    // B6 storage capacity check (docs/claude/bir-readings.md "Storage check"): the volume that holds the app's files
+    // (filesDir — where the SQLCipher DB / journal lives). availableBytes = what THIS app may still write (excludes the
+    // root-reserved blocks). Returned as Double (JS number).
+    AsyncFunction("freeBytes") {
+      val dir = appContext.reactContext?.filesDir ?: throw ExportWriteException("no context")
+      StatFs(dir.path).availableBytes.toDouble()
+    }
+
+    AsyncFunction("totalBytes") {
+      val dir = appContext.reactContext?.filesDir ?: throw ExportWriteException("no context")
+      StatFs(dir.path).totalBytes.toDouble()
     }
   }
 

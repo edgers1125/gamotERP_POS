@@ -65,6 +65,7 @@ import {
 } from '../db/policy';
 import { license } from '../license/license';
 import type { PosReadingResult } from '../bir/readingContract';
+import { runAutoZ, startAutoZSchedule, stopAutoZSchedule } from '../bir/autoZ';
 import { checkClockChange } from '../bir/clockWatch';
 import { realtime, type RealtimeConnection } from './realtime';
 
@@ -371,6 +372,9 @@ let readingsRetryAt = 0;
 let readingsFailures = 0;
 let readingsNotReady = false;
 let readingsIsolate = false;
+// A Z result said SERVER_Z_EXISTS: re-read bootstrap (its terminal.bir.last_z = the server's Z) so the next device Z
+// continues after the server's (readings.ts resolvePreviousZ).
+let bootstrapForLastZ = false;
 
 async function pushReadings(): Promise<boolean> {
   if (Date.now() < readingsRetryAt) return false;
@@ -416,6 +420,7 @@ async function pushReadings(): Promise<boolean> {
     readingsFailures = 0;
     readingsIsolate = false;
     await localStore.applyReadingResults(results);
+    if (results.some((r) => r.exceptions?.some((x) => x.kind === 'SERVER_Z_EXISTS'))) bootstrapForLastZ = true;
     const answered = new Set(results.map((r) => r.client_uuid));
     const unanswered = uuids.filter((u) => !answered.has(u));
     if (unanswered.length) {
@@ -680,6 +685,8 @@ async function runCycle(): Promise<boolean> {
     await localStore.init();
     // Clock watch (device journal §B8): a set clock / time-zone change becomes a CLOCK_CHANGE entry. Never throws.
     await checkClockChange();
+    // Automatic Z (src/bir/autoZ.ts): closes past business days — offline too; throttled, never throws, not awaited.
+    void runAutoZ();
     const enrollment = await localStore.getEnrollment();
     const flags = await localStore.getFlags();
     idle = !enrollment || flags.revoked;
@@ -716,9 +723,10 @@ async function runCycle(): Promise<boolean> {
     if (
       !now.updateRequired &&
       !now.revoked &&
-      ((catalogStale && !locked) || (!realtime.isLive() && Date.now() - lastBootstrapAt >= BOOTSTRAP_REFRESH_MS))
+      ((catalogStale && !locked) || bootstrapForLastZ || (!realtime.isLive() && Date.now() - lastBootstrapAt >= BOOTSTRAP_REFRESH_MS))
     ) {
       await refreshCatalogOnce(false);
+      bootstrapForLastZ = false;
       contacted = true;
     }
     if (check) {
@@ -832,6 +840,7 @@ export const syncEngine: SyncEngine = {
       }
     });
     appStateSub = AppState.addEventListener('change', onAppStateChange);
+    startAutoZSchedule(); // the automatic Z at midnight while the app runs
     // License lease signals (src/license/license.ts): stored, then the status (blockedReason, banners) recomputed.
     license.start(() => {
       void refreshStatus();
@@ -850,6 +859,7 @@ export const syncEngine: SyncEngine = {
     appStateSub?.remove();
     appStateSub = null;
     license.stop();
+    stopAutoZSchedule();
     realtime.setWanted(false);
   },
 

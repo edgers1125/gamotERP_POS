@@ -47,6 +47,8 @@ export interface ReadingTextOptions {
   /** payment_method_id → name (bootstrap / catalog payment methods). */
   methodName: (id: number) => string;
   terminalName?: string | null;
+  /** Z: the approving manager's name (MANUAL), printed under "Approved by". */
+  approverName?: string | null;
 }
 
 type AnyBody = ReadingBodyDraft | PosReadingBody;
@@ -76,6 +78,11 @@ export function readingTextLines(b: AnyBody | ZBodyDraft, opts: ReadingTextOptio
   if (z) {
     kv('Z counter', String(z.z_counter));
     kv('Reset counter', String(z.reset_counter));
+    if (z.trigger === 'AUTO_MIDNIGHT') kv('Made', 'Automatic (day end)');
+    else if (z.trigger === 'MANUAL') {
+      kv('Made', 'Manual');
+      if (opts.approverName) kv('Approved by', opts.approverName);
+    }
   }
   rule();
   kv('Beg. Invoice No.', dash(b.beginning_invoice_number));

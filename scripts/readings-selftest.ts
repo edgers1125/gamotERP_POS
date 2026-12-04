@@ -14,7 +14,18 @@ import type { SalePayload } from '@pos-api/contract';
 import { clockChangeOf, clockSampleNeedsSave } from '../src/bir/clockChange';
 import { GENESIS_HASH, nextJournalEntry, sha256Hex, verifyJournalChain, type JournalEntry } from '../src/bir/journal';
 import { lastZOf } from '../src/bir/readingContract';
+import { businessDate } from '@shared/business-day';
+
 import {
+  AUTO_Z_AUTO_TIME_OFF,
+  AUTO_Z_CLOCK_UNCHECKED,
+  AUTO_Z_MAX_DAYS_PER_RUN,
+  autoZClockProblem,
+  autoZDays,
+  manualZConfirmText,
+  nextBusinessDay,
+  zActivityDays,
+  zClosedThroughOf,
   centsText,
   computeReading,
   figuresPayload,
@@ -382,6 +393,110 @@ eq('open reading days', openReadingDays(input, D3), [D1, D3]);
 check('zClosedReason: no Z → sells', zClosedReason(null, D3) === null);
 check('zClosedReason: Z of today → refused', zClosedReason(D3, D3) !== null);
 check('zClosedReason: Z of yesterday → sells today', zClosedReason(D2, D3) === null);
+
+// ---- automatic Z (owner decision 2026-12-05): business day 00:00:00–23:59:59 Manila ------------------------------------
+{
+  const D4 = '2026-12-06';
+  const lastSecond = new Date(`${D3}T23:59:59+08:00`).toISOString();
+  const midnight = new Date(`${D4}T00:00:00+08:00`).toISOString();
+  const p1 = () => payload({ lines: [{ sku_id: 3, quantity: 1, unit_price: '10.00' }] });
+  const late = sale('m1', D3, 0, p1(), { sold_at: lastSecond });
+  const early = sale('m2', D4, 0, p1(), { sold_at: midnight });
+  eq('midnight: 23:59:59 is the old day, 00:00:00 the new one', zActivityDays({ previousZ: prevZ, serverReportedThrough: null, sales: [late, early], refunds: [] }), [D3, D4]);
+  const zD3 = computeReading({ day: D3, now: new Date(`${D4}T00:00:30+08:00`), previousZ: { z_counter: 41, business_date: D2, new_grand_total: '0.00' }, serverReportedThrough: null, sales: [late, early], refunds: [], drawers: [] });
+  eq('midnight: the Z of the old day takes 23:59:59, not 00:00:00', zD3.entries.map((e) => e.client_uuid), ['m1']);
+  eq('nextBusinessDay', [nextBusinessDay(D3), nextBusinessDay('2026-12-31')], [D4, '2027-01-01']);
+
+  // Which days close: never today / a future day; oldest first; days without activity get no Z.
+  eq('auto: at 00:00 the closed day only (never today)', autoZDays([D3, D4], D4, true), [D3]);
+  eq('auto: before midnight nothing closes', autoZDays([D3], D3, true), []);
+  eq('auto: missed days oldest first, the empty day skipped', autoZDays(zActivityDays({ previousZ: prevZ, serverReportedThrough: null, sales: [sale('a', D1, 9, p1()), sale('b', D3, 9, p1())], refunds: [] }), D4, true), [D1, D3]);
+  eq('auto: no activity → no Z', autoZDays(zActivityDays({ previousZ: prevZ, serverReportedThrough: null, sales: [], refunds: [] }), D4, true), []);
+  eq('auto: no Z anywhere → ONE first Z for the latest day', autoZDays([D1, D2, D3], D4, false), [D3]);
+  eq('auto: at most 31 days per run', autoZDays(Array.from({ length: 40 }, (_, i) => `2026-10-${String(i + 1).padStart(2, '0')}`), D4, true).length, AUTO_Z_MAX_DAYS_PER_RUN);
+  // Activity kinds: a refund, a late void of an already-reported sale (the void's day), a late document folded forward.
+  eq('activity: refund day', zActivityDays({ previousZ: prevZ, serverReportedThrough: null, sales: [], refunds: [{ refunded_at: at(D2, 10), reported: false }] }), [D2]);
+  eq('activity: late void → the void day', zActivityDays({ previousZ: prevZ, serverReportedThrough: null, sales: [{ ...reportedSale, voided_at: at(D2, 9) }], refunds: [] }), [D2]);
+  eq('activity: reported void → nothing', zActivityDays({ previousZ: prevZ, serverReportedThrough: null, sales: [{ ...reportedSale, void_reported: true }], refunds: [] }), []);
+  const lateDoc = sale('l1', '2026-12-01', 9, p1()); // dated before the last Z (2026-12-02), never reported
+  eq('activity: late doc alone → the day after the last Z', zActivityDays({ previousZ: prevZ, serverReportedThrough: null, sales: [lateDoc], refunds: [] }), [D1]);
+  eq('activity: late doc joins a later activity day', zActivityDays({ previousZ: prevZ, serverReportedThrough: null, sales: [lateDoc, sale('l2', D3, 9, p1())], refunds: [] }), [D3]);
+  eq('activity: server-reported days are not activity', zActivityDays({ previousZ: prevZ, serverReportedThrough: D1, sales: [sale('s', D1, 9, p1())], refunds: [] }), []);
+
+  // Clock trust: the corrected clock decides — a device clock set ahead never closes the day early.
+  eq('clock: auto time off → waits', autoZClockProblem({ autoTimeKnown: true, autoTimeOn: false, anchored: true }), AUTO_Z_AUTO_TIME_OFF);
+  eq('clock: no anchor + auto time unknown → waits', autoZClockProblem({ autoTimeKnown: false, autoTimeOn: false, anchored: false }), AUTO_Z_CLOCK_UNCHECKED);
+  eq('clock: no anchor but auto time on → runs', autoZClockProblem({ autoTimeKnown: true, autoTimeOn: true, anchored: false }), null);
+  eq('clock: anchored, old build (auto time unknown) → runs', autoZClockProblem({ autoTimeKnown: false, autoTimeOn: false, anchored: true }), null);
+  const corrected = new Date(`${D3}T23:58:00+08:00`); // the wall clock says 00:05 next day; the anchor says 23:58
+  eq('clock ahead: today comes from the corrected time', autoZDays([D3], businessDate(corrected), true), []);
+
+  // Who blocks selling: a MANUAL Z of today (or a server Z of today) — never an AUTO Z.
+  eq('confirm text (owner wording)', manualZConfirmText(D3), `This closes ${D3}. Selling stops for the rest of the day and resumes at midnight.`);
+  const manualToday = zClosedThroughOf([{ business_date: D3, trigger: 'MANUAL' }], null);
+  check('manual Z of today → selling refused today', zClosedReason(manualToday, D3) !== null);
+  check('manual Z of today → sells again at midnight', zClosedReason(manualToday, D4) === null);
+  check('legacy Z (no trigger) counts as manual', zClosedReason(zClosedThroughOf([{ business_date: D3 }], null), D3) !== null);
+  const autoOnly = zClosedThroughOf([{ business_date: D3, trigger: 'AUTO_MIDNIGHT' }], null);
+  eq('auto Z never closes selling', autoOnly, null);
+  check('auto Z of a day + clock back on that day → still sells', zClosedReason(autoOnly, D3) === null);
+  eq('manual of yesterday + auto of today-1 → max of manual only', zClosedThroughOf([{ business_date: D1, trigger: 'MANUAL' }, { business_date: D2, trigger: 'AUTO_MIDNIGHT' }], null), D1);
+  eq('server Z date still counts', zClosedThroughOf([], D3), D3);
+  // A manual Z of today → midnight makes no second Z of it (the day is the last Z's, nothing after).
+  eq('manual Z of today → no auto Z of it at midnight', autoZDays(zActivityDays({ previousZ: { z_counter: 42, business_date: D3, new_grand_total: '1.00' }, serverReportedThrough: null, sales: [{ ...sale('x', D3, 9, p1()), reported_as: 'SALE' }], refunds: [] }), D4, true), []);
+
+  // Payload + print of the trigger.
+  const body = readingBodyDraft(zD3, { terminalId: 1, generatedAt: midnight, userId: 7, header: { min: null, serial_number: null, ptu_number: null, ptu_issued_at: null, tin: null, business_name: 'B', branch_name: null } });
+  const autoDraft = zBodyDraft(zD3, body, { trigger: 'AUTO_MIDNIGHT', approvedByUserId: 99 });
+  eq('auto draft: trigger + nobody', [autoDraft.trigger, autoDraft.generated_by_user_id, autoDraft.approved_by_user_id, autoDraft.business_date, autoDraft.generated_at], ['AUTO_MIDNIGHT', null, null, D3, midnight]);
+  const manualDraft = zBodyDraft(zD3, body, { trigger: 'MANUAL', approvedByUserId: 99 });
+  eq('manual draft: cashier + approver', [manualDraft.trigger, manualDraft.generated_by_user_id, manualDraft.approved_by_user_id], ['MANUAL', 7, 99]);
+  const txt = readingTextLines(manualDraft, { widthChars: 32, methodName: () => 'Cash', approverName: 'Ana Reyes' });
+  check('manual print: Made Manual + Approved by', txt.some((l) => l.startsWith('Made') && l.endsWith('Manual')) && txt.some((l) => l.includes('Ana Reyes')));
+  check('auto print: Made Automatic', readingTextLines(autoDraft, { widthChars: 32, methodName: () => 'Cash' }).some((l) => l.includes('Automatic')));
+  check('trigger lines fit the width', [...txt, ...readingTextLines(autoDraft, { widthChars: 32, methodName: () => 'Cash' })].every((l) => l.length <= 32));
+}
+
+// ---- SERVER_Z_EXISTS: the next device Z continues after the server's Z ----------------------------------------------
+{
+  const devZ: PreviousZ = { z_counter: 5, business_date: D2, new_grand_total: '100.00' };
+  const serverSameDay: PreviousZ = { z_counter: 5, business_date: D2, new_grand_total: '120.00' };
+  const r1 = resolvePreviousZ(devZ, serverSameDay, null);
+  eq('server Z exists (same counter + day, other total) → server wins', r1, { previousZ: serverSameDay, serverReportedThrough: D2 });
+  eq('server Z of a later day at the same counter → server wins', resolvePreviousZ(devZ, { ...serverSameDay, business_date: D3 }).previousZ?.business_date, D3);
+  eq('same Z echoed back → stays the device one (no floor)', resolvePreviousZ(devZ, { ...devZ }, null), { previousZ: devZ, serverReportedThrough: null });
+  eq('server Z older at the same counter → device', resolvePreviousZ(devZ, { ...serverSameDay, business_date: D1 }).previousZ, devZ);
+  eq('server lower counter, later day → device (counter never goes back)', resolvePreviousZ(devZ, { z_counter: 4, business_date: D3, new_grand_total: '1.00' }).previousZ, devZ);
+  const s = sale('c1', D3, 9, payload({ lines: [{ sku_id: 3, quantity: 1, unit_price: '10.00' }] }));
+  const old = { ...sale('c0', D2, 9, payload({ lines: [{ sku_id: 3, quantity: 1, unit_price: '10.00' }] })), reported_as: 'SALE' as LocalEntryRole };
+  const next = computeReading({ day: D3, now: new Date(at(D3, 22)), previousZ: r1.previousZ, serverReportedThrough: r1.serverReportedThrough, sales: [old, s], refunds: [], drawers: [] });
+  eq('continuation: counter = server + 1, previous total = server', [next.zCounter, next.previousGrandTotal], [6, 12000]);
+  eq('continuation: only the new day counted', next.entries.map((e) => e.client_uuid), ['c1']);
+  eq('continuation: no Z problem', zReadingProblem(next, D3), null);
+  // Persisted floor after that Z (max-only); a stale bootstrap later (lower counter) keeps it.
+  const floor = maxDay(null, r1.serverReportedThrough);
+  const devZ6: PreviousZ = { z_counter: 6, business_date: D3, new_grand_total: centsText(next.newGrandTotal) };
+  eq('continuation: device Z #6 previous next, floor kept', resolvePreviousZ(devZ6, serverSameDay, floor), { previousZ: devZ6, serverReportedThrough: D2 });
+}
+
+// ---- refund payments: the refund's own lines = the sale's tender lines negated (server rule) -------------------------
+{
+  const split = payload({
+    lines: [{ sku_id: 3, quantity: 1, unit_price: '100.00' }],
+    payments: [
+      { payment_method_id: 1, amount: '60.00', tendered_amount: '60.00' },
+      { payment_method_id: 4, amount: '52.00', reference_number: 'R1' },
+    ],
+  });
+  const sold = { ...sale('p1', D2, 9, split), reported_as: 'SALE' as LocalEntryRole };
+  const refund: ReadingRefund = { client_uuid: 'pr1', return_number: 'POS1-RT-000009', refunded_at: at(D3, 10), reported: false, sale: saleFiguresOf(split, flags) };
+  const z = computeReading({ day: D3, now: new Date(at(D3, 22)), previousZ: { z_counter: 7, business_date: D2, new_grand_total: '500.00' }, serverReportedThrough: null, sales: [sold], refunds: [refund], drawers: [] });
+  eq('refund payments: each method negated, counted once', z.payments, [
+    { payment_method_id: 1, count: 1, amount: -6000 },
+    { payment_method_id: 4, count: 1, amount: -5200 },
+  ]);
+  eq('refund payments: total = −grand total = net', [z.figures.payments_total, z.figures.net_sales], [-11200, -11200]);
+}
 
 // ---- reprint text + clock watch ---------------------------------------------------------------------------------------
 {

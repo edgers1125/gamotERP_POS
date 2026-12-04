@@ -31,6 +31,7 @@ import { errorMessage } from './src/components/shell/format';
 import { isExpoGo } from './src/config/runtime';
 import type { EnrollmentState } from './src/contracts';
 import { localStore } from './src/db/localStore';
+import { refreshStorageCheck } from './src/bir/storageStatus';
 import { useCustomerDisplay } from './src/display/useCustomerDisplay';
 import { deviceKey } from './src/device/deviceKey';
 import { initPrinter } from './src/printer/printerSettings';
@@ -190,6 +191,12 @@ function Shell() {
     if (!ready) return;
     syncEngine.start();
     return () => syncEngine.stop();
+  }, [ready]);
+
+  // B6 storage capacity check at start-up (then every 50 sales — src/sale/checkout.ts; docs/claude/bir-readings.md).
+  useEffect(() => {
+    if (!ready) return;
+    void refreshStorageCheck();
   }, [ready]);
 
   // Attendance kiosk mode: the cached on/off + employee list (the sync engine re-asks the server after each bootstrap).

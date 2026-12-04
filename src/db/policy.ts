@@ -42,8 +42,9 @@ export interface BlockInputs {
   license?: LicenseCode | null;
   /** Android "Automatic date & time" is on (src/device/autoTime.ts). `false` blocks selling; absent = not checked. */
   autoTimeOn?: boolean;
-  /** The last Manila business day closed by a Z-reading of this terminal (device's own or bootstrap last_z); selling is
-   * refused on it and before (docs/claude/bir-readings.md "Rules"). null / absent = none. */
+  /** The last Manila business day closed by a MANUAL device Z or a server Z (bootstrap last_z) — never an automatic
+   * midnight Z (readings.ts zClosedThroughOf); selling is refused on it and before (docs/claude/bir-readings.md
+   * "Rules"). null / absent = none. */
   zClosedThrough?: string | null;
   now?: Date;
 }

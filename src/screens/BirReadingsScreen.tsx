@@ -5,10 +5,13 @@
 import { useFocusEffect } from '@react-navigation/native';
 import type { NativeStackScreenProps } from '@react-navigation/native-stack';
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Alert, ScrollView, Text, View } from 'react-native';
+import { ScrollView, Text, View } from 'react-native';
 
 import type { RootStackParamList } from '../../App';
 import { useCashier } from '../auth/cashierSession';
+import { runAutoZ } from '../bir/autoZ';
+import type { ZApprover } from '../bir/zApproval';
+import { ManualZDialog } from '../components/bir/ManualZDialog';
 import { readingQueueSummary, readingRowBadge } from '../components/bir/readingQueue';
 import { Chip, Segmented, StatusBadge } from '../components/sale/ui';
 import { errorMessage, formatDateTime } from '../components/shell/format';
@@ -55,6 +58,7 @@ export function BirReadingsScreen(_props: Props) {
   const [loadError, setLoadError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState<null | 'X' | 'Z' | 'verify' | string>(null);
+  const [zDialog, setZDialog] = useState(false);
 
   // Day choices: the days a Z is still needed for (oldest first) + today.
   const dayOptions = useMemo(() => {
@@ -90,38 +94,54 @@ export function BirReadingsScreen(_props: Props) {
   useFocusEffect(
     useCallback(() => {
       void reload();
+      void runAutoZ(); // a past day still open closes now (throttled; its Z shows up through the store event)
     }, [reload]),
   );
   // Sales, voids, drawer ops and sync results all change the figures / statuses.
   useEffect(() => onLocalStoreEvent(() => void reload()), [reload]);
 
-  /** Prints recorded lines; returns the note to show (the reading is already recorded either way). */
-  const printLines = async (lines: string[], what: string): Promise<Notice> => {
+  /** Prints recorded lines; returns the note to show and whether it printed (the reading is already recorded either way).
+   * `retry` = where to print it again (a Z: "ready to print" above; an X / reprint: Reprint). */
+  const printLines = async (lines: string[], what: string, retry: string): Promise<{ notice: Notice; printed: boolean }> => {
     if (!printerChosen) {
-      return { kind: 'warning', message: `${what} is recorded. No receipt printer is set up (Settings → Receipt printer) — it is shown on screen.` };
+      return {
+        notice: { kind: 'warning', message: `${what} is recorded. No receipt printer is set up (Settings → Receipt printer) — it is shown on screen.` },
+        printed: false,
+      };
     }
     try {
       await printer.printText(lines);
-      return { kind: 'success', message: `${what} is recorded and printed.` };
+      return { notice: { kind: 'success', message: `${what} is recorded and printed.` }, printed: true };
     } catch (e) {
       return {
-        kind: 'warning',
-        message: `${what} is recorded, but printing failed: ${errorMessage(e, 'printer error')}. It is shown on screen — use Reprint once the printer is back.`,
+        notice: {
+          kind: 'warning',
+          message: `${what} is recorded, but printing failed: ${errorMessage(e, 'printer error')}. It is shown on screen — ${retry} once the printer is back.`,
+        },
+        printed: false,
       };
     }
   };
 
-  const record = async (kind: ReadingKind) => {
+  const record = async (kind: ReadingKind, approver?: ZApprover) => {
     if (!selectedDate) return;
     setBusy(kind);
     setNotice(null);
     try {
-      const r = await localStore.recordReading(kind, { businessDate: selectedDate, userId, widthChars: currentPrinterWidth() });
+      const r = await localStore.recordReading(kind, {
+        businessDate: selectedDate,
+        userId,
+        widthChars: currentPrinterWidth(),
+        approvedByUserId: approver?.userId ?? null,
+        approverName: approver?.name ?? null,
+      });
       const what = kind === 'Z' ? `The Z-reading for ${selectedDate}` : `The X-reading for ${selectedDate}`;
       setShown({ title: kind === 'Z' ? `Z-reading · ${selectedDate} (printed)` : `X-reading · ${selectedDate} (printed)`, lines: r.lines });
       // A Z'd day leaves the "Z needed for" list: fall back to the next default day.
       if (kind === 'Z') setPicked(null);
-      setNotice(await printLines(r.lines, what));
+      const out = await printLines(r.lines, what, kind === 'Z' ? 'use "Print" under "ready to print"' : 'use Reprint');
+      if (kind === 'Z' && out.printed) await localStore.markReadingPrinted(r.client_uuid).catch(() => undefined);
+      setNotice(out.notice);
       syncEngine.syncNow().catch(() => undefined);
     } catch (e) {
       setNotice({ kind: 'danger', message: errorMessage(e, 'The reading could not be recorded.') });
@@ -131,19 +151,25 @@ export function BirReadingsScreen(_props: Props) {
     }
   };
 
+  /** First print of a Z recorded earlier (automatic Z / failed print) — not a reprint, nothing is journaled. */
+  const printReady = async (z: ReadingDays['unprintedZ'][number]) => {
+    setBusy(z.client_uuid);
+    setNotice(null);
+    try {
+      const out = await printLines(z.lines, `The Z-reading for ${z.business_date}`, 'try "Print" again');
+      if (out.printed) await localStore.markReadingPrinted(z.client_uuid);
+      setNotice(out.notice);
+    } catch (e) {
+      setNotice({ kind: 'danger', message: errorMessage(e, 'The Z-reading could not be printed.') });
+    } finally {
+      setBusy(null);
+      void reload();
+    }
+  };
+
   const confirmZ = () => {
     if (!selectedDate || !days) return;
-    const isToday = selectedDate === days.today;
-    Alert.alert(
-      `Print the Z-reading for ${selectedDate}?`,
-      `This closes business day ${selectedDate}. ${
-        isToday ? 'Selling stops on this tablet for the rest of today and resumes on the next business day.' : 'No more sales can be made on this tablet for that day.'
-      } A Z-reading can't be undone.`,
-      [
-        { text: 'Cancel', style: 'cancel' },
-        { text: 'Print Z-reading', style: 'destructive', onPress: () => void record('Z') },
-      ],
-    );
+    setZDialog(true);
   };
 
   const reprint = async (row: LocalReadingRow) => {
@@ -153,7 +179,7 @@ export function BirReadingsScreen(_props: Props) {
     try {
       const r = await localStore.recordReprint({ document: row.type, refClientUuid: row.client_uuid, userId, widthChars: currentPrinterWidth() });
       setShown({ title: `${rowTitle(row)} — reprint #${r.payload.print_no}`, lines: r.lines });
-      setNotice(await printLines(r.lines, `Reprint #${r.payload.print_no}`));
+      setNotice((await printLines(r.lines, `Reprint #${r.payload.print_no}`, 'use Reprint')).notice);
       syncEngine.syncNow().catch(() => undefined);
     } catch (e) {
       setNotice({ kind: 'danger', message: errorMessage(e, 'The reprint could not be recorded.') });
@@ -183,6 +209,22 @@ export function BirReadingsScreen(_props: Props) {
     <Screen title="BIR readings" refreshing={loading} onRefresh={() => void reload()}>
       {loadError ? <Banner kind="danger" message={loadError} style={styles.gap} /> : null}
       {notice ? <Banner kind={notice.kind} message={notice.message} style={styles.gap} /> : null}
+      {days?.autoZPostponed ? <Banner kind="warning" title="Automatic Z-reading waiting" message={days.autoZPostponed} style={styles.gap} /> : null}
+      {days?.unprintedZ.map((z) => (
+        <View key={z.client_uuid} style={[styles.ready, styles.gap]}>
+          <Text style={styles.readyText}>
+            Z of {z.business_date} ready to print (Z-reading #{z.z_counter} — recorded, not printed yet).
+          </Text>
+          <Button
+            title="Print"
+            compact
+            onPress={() => void printReady(z)}
+            loading={busy === z.client_uuid}
+            disabled={!!busy && busy !== z.client_uuid}
+          />
+          <Button title="View" variant="ghost" compact onPress={() => setShown({ title: `Z-reading #${z.z_counter} · ${z.business_date}`, lines: z.lines })} />
+        </View>
+      ))}
 
       <View style={styles.columns}>
         <View style={styles.column}>
@@ -230,7 +272,8 @@ export function BirReadingsScreen(_props: Props) {
             </View>
             {zProblem ? <Banner kind="info" title="Z-reading not available" message={zProblem} style={styles.topGap} /> : null}
             <Text style={styles.caption}>
-              An X-reading changes nothing. A Z-reading closes the business day: selling stops on this tablet for the rest of it.
+              An X-reading changes nothing. Each business day with sales is closed automatically by a Z-reading after midnight.
+              Print Z-reading closes today early (manager or owner approval): selling stops for the rest of the day and resumes at midnight.
             </Text>
           </Card>
 
@@ -337,6 +380,18 @@ export function BirReadingsScreen(_props: Props) {
           })
         )}
       </Card>
+
+      {selectedDate && zDialog ? (
+        <ManualZDialog
+          visible
+          day={selectedDate}
+          onCancel={() => setZDialog(false)}
+          onApproved={(approver) => {
+            setZDialog(false);
+            void record('Z', approver);
+          }}
+        />
+      ) : null}
     </Screen>
   );
 }
@@ -375,4 +430,16 @@ const useStyles = makeStyles((c, t) => ({
   rowMain: { flex: 1, minWidth: 200 },
   rowTitle: { ...t.bodyStrong },
   rowActions: { flexDirection: 'row', gap: spacing.sm },
+  ready: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    flexWrap: 'wrap',
+    gap: spacing.md,
+    padding: spacing.md,
+    borderRadius: radius.md,
+    borderWidth: 1,
+    borderColor: c.border,
+    backgroundColor: c.surface,
+  },
+  readyText: { ...t.bodyStrong, color: c.text, flex: 1, minWidth: 220 },
 }));

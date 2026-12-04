@@ -8,6 +8,8 @@ import { api } from '../api/client';
 import { cashierSession } from '../auth/cashierSession';
 import { appVersionName } from '../config/runtime';
 import { stampClock } from '../device/clockStamp';
+import { storageFullMessageOf } from '../bir/storageCheck';
+import { noteSaleRecorded } from '../bir/storageStatus';
 import { localStore } from '../db/localStore';
 import { syncEngine } from '../sync/syncEngine';
 import { cardPayload, cartTotals, chargedLineOf, discountNeedsApproval, isStatutoryLine, lineStatutoryType, multiCard, rxLinesOf, statutoryCardsProblem, statutoryPayloadFields, type CartState } from './cart';
@@ -181,7 +183,15 @@ export async function completeSale(input: {
     totals: totalsPayload(totals),
   };
 
-  const sale = await localStore.recordSale((invoiceSeq) => ({ ...base, invoice_seq: invoiceSeq, sold_at: soldAt.toISOString() }));
+  let sale: LocalSale;
+  try {
+    sale = await localStore.recordSale((invoiceSeq) => ({ ...base, invoice_seq: invoiceSeq, sold_at: soldAt.toISOString() }));
+  } catch (e) {
+    // B6: the sale + its journal entry are ONE local transaction — a full disk fails it as a whole (nothing recorded).
+    const full = storageFullMessageOf(e);
+    throw full ? new Error(full) : e;
+  }
+  noteSaleRecorded(); // B6: re-checks storage after every 50th sale
 
   rememberReceiptSnapshot(sale.client_uuid, {
     lines: state.lines.map((l) => ({

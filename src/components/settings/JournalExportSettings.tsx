@@ -16,6 +16,8 @@ import {
   verifyExportApprover,
   type ExportApprover,
 } from '../../bir/journalExportService';
+import { storageSummaryText } from '../../bir/storageCheck';
+import { refreshStorageCheck, useStorageStatus } from '../../bir/storageStatus';
 import type { JournalExportStatus } from '../../contracts';
 import { localStore } from '../../db/localStore';
 import { makeStyles } from '../../ui/brandTheme';
@@ -40,9 +42,11 @@ export function JournalExportSettings() {
   const [progress, setProgress] = useState<string | null>(null);
   const [message, setMessage] = useState<{ kind: 'success' | 'danger' | 'info'; text: string } | null>(null);
   const available = journalExportAvailable();
+  const storage = useStorageStatus((s) => s.check);
 
   const load = useCallback(() => {
     localStore.journalExportStatus().then(setStatus, () => setStatus(null));
+    void refreshStorageCheck(); // B6: the "Storage" line is current whenever Settings opens
     exportApprovers().then(
       (list) => {
         setApprovers(list);
@@ -100,6 +104,7 @@ export function JournalExportSettings() {
         label="Last export"
         value={status?.lastExportAt ? `${formatDateTime(status.lastExportAt)} · ${status.lastPeriod?.from ?? '?'} to ${status.lastPeriod?.to ?? '?'}` : 'Never'}
       />
+      <Line label="Storage" value={storage ? storageSummaryText(storage) : 'Checking…'} />
       {message ? <Banner kind={message.kind} message={message.text} style={styles.banner} /> : null}
       {!available ? (
         <Text style={styles.note}>Journal export needs the POS app build (not available in this preview).</Text>

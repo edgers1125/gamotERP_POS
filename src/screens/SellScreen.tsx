@@ -35,6 +35,7 @@ import { SoldByDialog } from '../components/sale/SoldByDialog';
 import { TotalsSummary } from '../components/sale/TotalsSummary';
 import { Chip } from '../components/sale/ui';
 import { DrawerGateBanner } from '../components/drawer/DrawerGateBanner';
+import { StorageBanner } from '../components/bir/StorageBanner';
 import { useDrawerGate } from '../drawer/useCashDrawer';
 
 /** Window width from which the search and the cart sit side by side. */
@@ -288,6 +289,8 @@ export function SellScreen({ navigation }: SellScreenProps) {
     <View style={styles.root}>
       {blocked ? <Banner kind="danger" title={sync.subscriptionLocked ? 'Subscription locked — selling stopped' : 'Selling is paused'} message={blocked} style={styles.banner} actionLabel={blocked === AUTO_TIME_OFF_MESSAGE ? 'Date & time settings' : undefined} onAction={blocked === AUTO_TIME_OFF_MESSAGE ? () => void autoTime.openSettings() : undefined} /> : null}
       {!blocked ? <DrawerGateBanner gate={drawer} style={styles.banner} /> : null}
+      {/* B6 storage capacity warning — informational, never blocks (docs/claude/bir-readings.md "Storage check"). */}
+      {!blocked ? <StorageBanner style={styles.banner} /> : null}
       {!blocked && data.error ? <Banner kind="warning" message={data.error} style={styles.banner} /> : null}
       {!sync.online && !blocked ? (
         <Banner kind="warning" message="Offline — sales are saved on this device and sent when the connection is back." style={styles.banner} />

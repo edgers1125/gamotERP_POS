@@ -14,25 +14,32 @@ receipt carries one.
 | File | Owns |
 |---|---|
 | `src/bir/journal.ts` | PURE: journal kinds, `GENESIS_HASH`, `sha256Hex`, `nextJournalEntry`, `journalEntryHash`, `verifyJournalRun` / `verifyJournalChain` |
-| `src/bir/readings.ts` | PURE: `saleFiguresOf` (one sale's figures from its payload via the shared pricing), `computeReading` (THE device reading — mirrors backend `lib/bir-readings.ts computeReading`), `readingBodyDraft` / `zBodyDraft` / `figuresPayload`, `zReadingProblem`, `openReadingDays`, `resolvePreviousZ` (+ stored server-reported floor, `maxDay`), `zClosedReason` (selling after a Z; re-exported by `src/db/policy.ts`), drawer helpers |
-| `src/bir/readingText.ts` | PURE: `readingTextLines` (the printed X / Z = the journaled `printed_text`), `reprintTextLines` |
+| `src/bir/readings.ts` | PURE: `saleFiguresOf` (one sale's figures from its payload via the shared pricing), `computeReading` (THE device reading — mirrors backend `lib/bir-readings.ts computeReading`), `readingBodyDraft` / `zBodyDraft` / `figuresPayload`, `zReadingProblem`, `openReadingDays`, `resolvePreviousZ` (+ stored server-reported floor, `maxDay`; server wins at an equal counter after SERVER_Z_EXISTS), `zClosedReason` / `zClosedThroughOf` (selling after a MANUAL Z; re-exported by `src/db/policy.ts`), `manualZConfirmText`, auto-Z rules `zActivityDays` / `autoZDays` / `autoZClockProblem` / `nextBusinessDay` (`ZTrigger`), drawer helpers |
+| `src/bir/readingText.ts` | PURE: `readingTextLines` (the printed X / Z = the journaled `printed_text`; a Z prints "Made Automatic (day end)" / "Manual" + "Approved by"), `reprintTextLines` |
+| `src/bir/autoZ.ts` | App side of the automatic Z: `runAutoZ` (throttled 1 / min, `force` from the midnight timer) → `localStore.runAutoZ` → first print of each Z made when a printer is set up (→ `markReadingPrinted`); `startAutoZSchedule` / `stopAutoZSchedule` (midnight timer, started by `syncEngine.start`) |
+| `src/bir/zApproval.ts` | Manual-Z approval: `zApprovers` (= `exportApprovers`), `verifyZApprover` (offline PIN via `cashierSession.verifyPin`) |
+| `src/components/bir/ManualZDialog.tsx` | Print Z dialog: owner confirm text + approver chips + PIN → `onApproved(approver)` |
 | `src/bir/readingContract.ts` | The v1 contract types below (`PosReadingOp`, payloads, results) + `lastZOf` (lenient bootstrap `terminal.bir.last_z`). Delete once W1 puts them in `@pos-api/contract` |
 | `src/bir/clockChange.ts` / `clockWatch.ts` | §B8: pure set-clock / time-zone detection (wall vs monotonic, 5 min) / the runtime check the sync engine calls each cycle |
 | `src/db/schema.ts` v6 / v7 | v6: tables `journal` (append-only: UPDATE / DELETE triggers), `readings` (X / Z / reprints = their signed op queue), `z_reading_entries`; `local_refunds.return_number` / `device_id`. v7: `journal` rebuilt (rows copied verbatim, triggers re-created) so `kind` accepts `EXPORT` |
 | `src/bir/journalExport.ts` | B7 PURE: period / passphrase rules, `quickPeriods`, Manila day bounds, `buildExportManifest`, `exportDocumentChunks` (the document streamed as JSON text), `exportJournalBody` (EXPORT entry), `exportReminder` (30 days), `verifyExportDocument` |
 | `src/bir/journalExportService.ts` | B7 app side: the manager gate (`exportApprovers`, `verifyExportApprover`), `runJournalExport` (plan → SAF save-as → native writer page by page → EXPORT entry), `journalExportReminderText` |
-| `modules/pos-export/` | Local Expo module (Kotlin, no deps): `createDocument` (SAF ACTION_CREATE_DOCUMENT via `OnActivityResult`), GERPJX1 writer `beginEncryptedFile` / `writeText` / `finish` (bytes + file sha256) / `abort` (deletes the partial file) |
-| `src/components/settings/JournalExportSettings.tsx` | Settings → "Journal export" group (period chips / From–To, approver chips + PIN, passphrase ×2, Export, last export); hidden on attendance-only tablets |
+| `modules/pos-export/` | Local Expo module (Kotlin, no deps): `createDocument` (SAF ACTION_CREATE_DOCUMENT via `OnActivityResult`), GERPJX1 writer `beginEncryptedFile` / `writeText` / `finish` (bytes + file sha256) / `abort` (deletes the partial file); B6 `freeBytes` / `totalBytes` (StatFs on `filesDir` — the DB's volume) |
+| `src/components/settings/JournalExportSettings.tsx` | Settings → "Journal export" group (last export, B6 "Storage" line, period chips / From–To, approver chips + PIN, passphrase ×2, Export); hidden on attendance-only tablets |
+| `src/bir/storageCheck.ts` | B6 PURE: thresholds, `journalBytesPerDay`, `evaluateStorage` (OK / WARN / CRITICAL / UNKNOWN), `storageSummaryText` (Settings line), `storageBanner`, `isStorageFullError` / `storageFullMessageOf` / `STORAGE_FULL_MESSAGE` |
+| `src/bir/storageStatus.ts` | B6 app side: zustand `useStorageStatus`, `refreshStorageCheck` (native free bytes + `localStore.journalStats`), `noteSaleRecorded` (every 50th sale) |
+| `src/components/bir/StorageBanner.tsx` | B6 warning banner on Sell + Settings (nothing while OK / unreadable; hidden on attendance-only Settings) |
+| `scripts/storage-selftest.ts` | B6 self-test (thresholds, growth window, wording, storage-full error mapping) |
 | `src/components/bir/JournalExportReminder.tsx` | The 30-day reminder banner on Settings + Check-in (hidden on attendance-only tablets) |
 | `scripts/journalExportFormat.ts` / `journal-export-decrypt.ts` / `journal-export-selftest.ts` | The GERPJX1 format in Node (twin of the Kotlin writer) / the office decrypt + verify tool / the self-test (59 checks) |
-| `src/db/localStore.ts` | `appendJournal` (inside the caller's transaction) + journaling in `recordSale` / `recordVoid` / drawer ops / `recordLocalRefund`; readings API (see "Screen API"); `readZState` (previous Z, closed-through day, server-reported floor from meta `bir_server_reported_through:<terminalId>`); `recordReading` builds + stores in ONE `withDb` scope under `counterLock`; reading op queue |
-| `src/sync/syncEngine.ts` | `pushReadings` (POST /pos/readings after the outbox), `SyncStatus.readings`, `checkClockChange` per cycle |
+| `src/db/localStore.ts` | `appendJournal` (inside the caller's transaction) + journaling in `recordSale` / `recordVoid` / drawer ops / `recordLocalRefund`; readings API (see "Screen API"); `readZState` (previous Z, closed-through day, server-reported floor from meta `bir_server_reported_through:<terminalId>`); `recordReading` (X / MANUAL Z) and `runAutoZ` (AUTO_MIDNIGHT Zs) build + store (`storeReading`) in ONE `withDb` scope under `counterLock`; `readActivityDays` (light candidates); unprinted Zs in meta `bir_z_unprinted` (`markReadingPrinted`); reading op queue; B6 `journalStats` (count, text bytes, first entry, entries since) |
+| `src/sync/syncEngine.ts` | `pushReadings` (POST /pos/readings after the outbox; a SERVER_Z_EXISTS result → bootstrap re-read for `last_z`), `SyncStatus.readings`, `checkClockChange` + `runAutoZ` per cycle (offline too), midnight timer start / stop |
 | `src/api/client.ts` | `api.readings(ops)` |
-| `src/screens/BirReadingsScreen.tsx` | Top-bar section "Readings" (route `Readings`, App.tsx; not registered on attendance-only tablets): business-day chips (open days + today), X / Z preview (monospace, as printed; warnings, late documents), Print X / Print Z (Z: confirm dialog; disabled with the preview's `problem` shown), record → print (no printer / print error: recorded + shown on screen), past readings / reprints (View, Reprint → `recordReprint`), Verify journal, queue status. Never selling-blocked |
+| `src/screens/BirReadingsScreen.tsx` | Top-bar section "Readings" (route `Readings`, App.tsx; not registered on attendance-only tablets): business-day chips (open days + today), X / Z preview (monospace, as printed; warnings, late documents), Print X / Print Z (Z: `ManualZDialog` confirm + manager / owner PIN; disabled with the preview's `problem` shown), record → print (no printer / print error: recorded + shown on screen), "Z of <date> ready to print" rows (first print → `markReadingPrinted`), "Automatic Z-reading waiting" banner (`autoZPostponed`), runs `runAutoZ` on focus, past readings / reprints (View, Reprint → `recordReprint`), Verify journal, queue status. Never selling-blocked |
 | `src/components/bir/readingQueue.ts` | Pure wording: `readingQueueSummary(SyncStatus.readings)` (incl. "waiting for the server to accept readings"), `readingRowBadge` — used by the Readings and Check-in screens |
 | `src/screens/ReceiptScreen.tsx` `doPrint` | Every reprint (any print after the first, or opened with `reprint`) → `recordReprint({ document: 'RECEIPT', printedText })` BEFORE printing the returned lines |
 | `src/screens/SyncStatusScreen.tsx` | Check-in → "BIR readings" group: queue summary, unsent / waiting / rejected, last error, "Waiting for the server to accept readings" banner when `serverNotReady` (hidden on attendance-only tablets) |
-| `scripts/readings-selftest.ts` | sha256 vs Node, chain + tamper, sale figures, roles / identities / late / open days, GROSS chain + gapless counter, first-Z opening, server last_z, server-reported floor (server Z → device Z → device Z), re-enrolled first Z refused, Z rules, text width, clock |
+| `scripts/readings-selftest.ts` | sha256 vs Node, chain + tamper, sale figures, roles / identities / late / open days, GROSS chain + gapless counter, first-Z opening, server last_z, server-reported floor (server Z → device Z → device Z), re-enrolled first Z refused, Z rules, text width, clock; auto-Z (midnight 23:59:59 / 00:00:00, missed days, no Z for an empty day, first Z = latest day, late-doc fold, clock trust / clock ahead), manual vs auto selling block, trigger payload + print, SERVER_Z_EXISTS continuation, refund payments (190 checks) |
 
 ## Rules
 
@@ -58,12 +65,42 @@ receipt carries one.
   first Z. **First Z refused on a re-enrolled tablet:** while the local DB holds sales / refunds of another `device_id`
   (an earlier enrollment — never on this device's readings) a FIRST Z is refused (`zReadingProblem`: "check in online
   so the server's last Z-reading is loaded"); with bootstrap last_z it isn't a first Z, so it continues the server chain.
+  **Server chain continuation (W1 SERVER_Z_EXISTS):** the server closed a day first while the tablet was offline → its
+  last_z has the SAME counter (date ≥ the device's, different Z) → the server's Z is previous (`resolvePreviousZ`), so the
+  next device Z = its counter + 1 on its grand total, and its date becomes the server-reported floor; the same Z echoed
+  back stays the device's own. A SERVER_Z_EXISTS result makes the sync engine re-read bootstrap at once.
   Z of a day ≤ the last Z's day → refused; a day with unreported sales before it (`open_days_before`) → Z the older day
-  first. A Z needs a signed-in cashier.
-- **Selling after a Z (decision to confirm with the owner):** a business day closed by a Z takes no more sales on the
-  tablet (`zClosedReason`, in `blockReason` and re-checked in `recordSale` on the stamped `sold_at`) — after today's Z the
-  till sells again on the next Manila business day. Voids are not refused (rule 6): a void after its day's Z is a
-  LATE_VOID on the next Z.
+  first. A manual Z needs a signed-in cashier (an automatic Z: nobody).
+- **Business day = 00:00:00–23:59:59 Asia/Manila. Automatic Z (owner decision 2026-12-05, trigger `AUTO_MIDNIGHT`):** the
+  tablet closes each PAST business day with activity by itself — at midnight while the app runs (`autoZ.ts` timer), else
+  at the first start / sync cycle / Readings-tab visit after it (offline too). business_date = the closed day,
+  generated_at = the actual corrected time, generated_by / approved_by null. Days = `zActivityDays` (server
+  `lib/bir-auto-z.ts` twin: an unreported sale / refund of the day, or an unreported void of an already-reported sale on
+  the void's day; a late document dated ≤ the last Z counts for the next activity day, else the day after the last Z) →
+  `autoZDays`: strictly before today, oldest first, ≤ 31 per run; no Z anywhere yet → ONE first Z for the latest day.
+  No activity → no Z (never a zero Z). A refused Z (e.g. first Z on a re-enrolled tablet) stops the run and is shown as
+  waiting. Recorded under `counterLock` like a sale, so it can't race one; a sale stamped before midnight but recorded
+  after the Z is a late entry of the next Z. An automatic Z NEVER blocks selling.
+- **Clock trust for the automatic Z:** "past midnight" = `businessDate(stampClock().at)` (the monotonic-anchor corrected
+  time), never the wall clock — a device clock set ahead can't close a day early. Postponed (nothing made; the reason on
+  the Readings tab) while Android Automatic date & time is OFF, or with no server anchor (after a reboot) and automatic
+  time not known ON (`autoZClockProblem`).
+- **Manual Z (trigger `MANUAL`):** Print Z → "This closes <date>. Selling stops for the rest of the day and resumes at
+  midnight." + a manager / owner PIN (`zApproval.ts`: the journal-export gate — offline PIN + `materialissuance.void` or
+  VOID approver) → `approved_by_user_id` + "Approved by" printed; `recordReading('Z')` refuses without
+  `approvedByUserId` and a signed-in cashier. Midnight then makes no second Z for that day.
+- **Printing a Z:** every Z is recorded (journal + op) BEFORE printing and listed in meta `bir_z_unprinted` until its
+  first print succeeds (`markReadingPrinted`) — an automatic Z prints by itself when a printer is set up; otherwise / on
+  a print error the Readings tab shows "Z of <date> ready to print". That first print is not a reprint (nothing
+  journaled); a print or reprint never advances a counter.
+- **Selling after a Z (owner decision 2026-12-05):** only a MANUAL device Z (absent trigger = MANUAL: Zs before v1.1) or a
+  server Z (bootstrap last_z) of the day closes selling for the rest of that day (`zClosedThroughOf` → `zClosedThrough`;
+  `readZState` skips Zs whose payload has `"trigger":"AUTO_MIDNIGHT"`) — `zClosedReason`, in `blockReason` and
+  re-checked in `recordSale` on the stamped `sold_at`; the till sells again at midnight. Voids are not refused (rule 6):
+  a void after its day's Z is a LATE_VOID on the next Z.
+- **Refund payments on X / Z:** a POS refund is always the whole sale, and the server stores its payments as the sale's
+  tender lines negated (`lib/record-sale.ts`); the device does the same from the refunded sale's payload (one count per
+  method per document, like the server's per-batch grouping). A refund of another device's sale has no figures here.
 - **Sync:** reading ops live in `readings` (status PENDING / DONE / REJECTED, never deleted) and go to POST /pos/readings,
   never /pos/sync, only once every outbox op created before them (`outbox_high_id`) is final. 404/405/501 → kept PENDING,
   retried hourly (manual Sync now retries at once); 400 on one op → REJECTED (kept); 5xx / network → own backoff. Never
@@ -75,11 +112,15 @@ receipt carries one.
 
 ## Screen API (used by BirReadingsScreen / Check-in / ReceiptScreen — see File map)
 
-- `localStore.readingDays()` → `{ today, openDays, lastZ, zClosedThrough }` — "Z needed for" list (oldest first), last Z.
+- `localStore.readingDays()` → `{ today, openDays, lastZ, zClosedThrough, unprintedZ, autoZPostponed }` — "Z needed for"
+  list (oldest first), last Z, Zs never printed (`{ client_uuid, business_date, z_counter, lines }` — "ready to print"),
+  why the automatic Z waits.
+- `localStore.runAutoZ({ widthChars })` → `{ today, made, postponed }` (call through `src/bir/autoZ.ts runAutoZ`, which
+  prints); `localStore.markReadingPrinted(clientUuid)` after a Z's first print.
 - `localStore.previewReading('X' | 'Z', { businessDate?, userId, widthChars })` → `{ body, lines, problem, warnings,
   lateEntries, openDaysBefore }` — show `lines` (monospace), disable "Print Z" while `problem` is set (show it), list
   `warnings`.
-- `localStore.recordReading(kind, same opts)` → `{ client_uuid, payload, lines, warnings }` — journal + op saved BEFORE
+- `localStore.recordReading(kind, same opts + Z: approvedByUserId / approverName)` → `{ client_uuid, payload, lines, warnings }` — journal + op saved BEFORE
   printing; then `printer.printText(lines)`. Throws the `problem` text.
 - `localStore.listReadings({ type?, businessDate?, limit? })` → past X / Z / reprints (`printed_text`, `status`, `result`).
 - `localStore.recordReprint({ document: 'X_READING' | 'Z_READING' | 'RECEIPT', refClientUuid, printedText?, userId,
@@ -130,6 +171,19 @@ UTF-8 on every Android version). Chunk i (from 0): nonce = iv with its last 4 by
 ‖ u32 i ‖ u8 final (1 on the last chunk only). So the plaintext manifest is authenticated, and a changed, reordered,
 truncated or extended file fails; the last chunk may be empty. The decrypted body = JSON `{ manifest, journal[],
 readings[], unsynced: { outbox[], readings[] } }` (`src/bir/journalExport.ts` header comment).
+
+## Storage check (B6, `pos-offline-unlimited.md` §B 6)
+
+- **When:** app start (App.tsx, once enrolled), after every 50th sale recorded here (`checkout.ts` → `noteSaleRecorded`,
+  in-memory counter) and each time Settings opens. **Measure:** free bytes = native `PosExport.freeBytes()` (StatFs
+  `availableBytes` on `filesDir`); growth/day = (journal text bytes ÷ entries + 256 B row overhead) × entries in the last
+  30 days ÷ 30 (a journal younger than 30 days: ÷ its age, ≥ 1 day) — `localStore.journalStats(sinceIso)`.
+- **Levels:** CRITICAL < 30 days left; WARN < 90 days left OR < 500 MB free; else OK. No growth → days unknown, level
+  by the 500 MB floor only. Expo Go / old native build → UNKNOWN (no banner; Settings says it can't be read).
+- **Never blocks** (not in `policy.ts`): banner on Sell (warning / danger "Storage almost full") + Settings, and the
+  Settings "Storage" line ("N GB free · about N days of journal"). A sale whose write fails with SQLITE_FULL /
+  "database or disk is full" / disk I/O error is not made (`recordSale` is one transaction); `checkout.ts` rethrows it as
+  `STORAGE_FULL_MESSAGE`, shown on the Payment screen.
 
 ## Reading sync contract (v1, 2026-12-05) — for the server builder (W1)
 

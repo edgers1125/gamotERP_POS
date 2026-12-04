@@ -21,4 +21,8 @@ export interface PosExportNativeModule {
   finish(handle: string): Promise<PosExportFinished>;
   /** Closes the writer and deletes the partial document (best effort). Safe to call for an unknown handle. */
   abort(handle: string): Promise<void>;
+  /** B6 storage check: bytes this app may still write on the volume holding its files (filesDir — the DB / journal). */
+  freeBytes(): Promise<number>;
+  /** B6 storage check: total size in bytes of that volume. */
+  totalBytes(): Promise<number>;
 }

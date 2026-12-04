@@ -11,6 +11,7 @@ import type { RootStackParamList } from '../../App';
 import { isAttendanceOnlyTerminal, unsentPunchCount } from '../attendance/attendanceKiosk';
 import { cashierSession, useCashier } from '../auth/cashierSession';
 import { JournalExportReminder } from '../components/bir/JournalExportReminder';
+import { StorageBanner } from '../components/bir/StorageBanner';
 import { JournalExportSettings } from '../components/settings/JournalExportSettings';
 import { ReceiptPrinterSettings } from '../components/settings/ReceiptPrinterSettings';
 import { Group, Line } from '../components/settings/SettingsGroup';
@@ -125,6 +126,7 @@ export function SettingsScreen({ onReEnroll }: Props) {
     <Screen title="Settings">
       {message ? <Banner kind={message.kind} message={message.text} style={styles.gap} /> : null}
       <JournalExportReminder hidden={attendanceOnly} style={styles.gap} />
+      <StorageBanner hidden={attendanceOnly} style={styles.gap} />
       {status.revoked ? (
         <Banner
           kind="danger"

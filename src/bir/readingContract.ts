@@ -80,6 +80,10 @@ export interface PosZReadingPayload extends PosReadingBody {
   new_grand_total: string;
   sales_for_the_day: string;
   grand_total_basis: 'GROSS';
+  // v1.1 (additive; absent = MANUAL): AUTO_MIDNIGHT = the tablet closed a past business day by itself (generated_by and
+  // approved_by null); MANUAL = Print Z mid-day, approved by a manager / owner (approved_by_user_id).
+  trigger?: 'AUTO_MIDNIGHT' | 'MANUAL';
+  approved_by_user_id?: number | null;
 }
 export type PosXReadingPayload = PosReadingBody;
 
