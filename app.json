@@ -49,7 +49,8 @@
         }
       ],
       "./plugins/withNoCameraCompatRotation",
-      "./plugins/withReleaseSigning"
+      "./plugins/withReleaseSigning",
+      "./plugins/withUsbPrinterAttach"
     ],
     "extra": {
       "note": "usesCleartextTraffic is for local development (http://10.0.2.2:4001). Release builds must use HTTPS with certificate pinning — see docs/plans/pos-android-app.md.",

@@ -14,6 +14,10 @@ Core rules: ../../CLAUDE.md (read first). Paths are relative to the repo root (g
 - `src/printer/printerConfig.ts` — pure: `PrinterSettings`, defaults, `normalizePrinterSettings`, `printerWidthChars`,
   `parseLanTarget`, `parseCharsPerLine`, `testPrintLines`
 - `src/printer/drivers.ts` — `createPrinterDriver(settings)` (one `EscPosDriver` per transport), `findUsbPrinter`
+  (by deviceName — only if the saved vendor/product ids match too — else by vendor + product id)
+- `plugins/withUsbPrinterAttach.js` (registered in `app.json` plugins) — MainActivity `USB_DEVICE_ATTACHED`
+  intent-filter + meta-data → generated `res/xml/pos_usb_device_filter.xml` (class 7 + a few vendor:product pairs);
+  also sets MainActivity `launchMode="singleTask"` (Expo's template default)
 - `src/printer/printerSettings.ts` — storage (expo-secure-store), `initPrinter` (App.tsx), `savePrinterSettings`,
   `currentPrinterWidth`, Bluetooth permission (`ensureBluetoothPermission`), lists, `testPrint`
 - `src/components/settings/ReceiptPrinterSettings.tsx` — Settings → "Receipt printer" group;
@@ -43,9 +47,15 @@ Core rules: ../../CLAUDE.md (read first). Paths are relative to the repo root (g
   so the Receipt screen's auto-print works on the first sale after a start.
 - **Permissions:** Android 12+ Bluetooth needs "Nearby devices" (BLUETOOTH_CONNECT) — asked from JS
   (`PermissionsAndroid`) when the user taps "Find paired printers" or Test print. Pairing itself is done in Android
-  Settings → Bluetooth (the app lists bonded devices only; no scanning, so no BLUETOOTH_SCAN / location). USB: the
-  system "Allow access" dialog when the printer is picked; Android forgets it on re-plug / restart, so the driver asks
-  again on the next print / check (no device-filter intent yet — that would need a config plugin).
+  Settings → Bluetooth (the app lists bonded devices only; no scanning, so no BLUETOOTH_SCAN / location). USB: see "USB permission" below.
+- **USB permission:** a grant from the "Allow access" dialog (`requestUsbPermission`, skipped when `hasPermission`)
+  is forgotten on re-plug / restart. `plugins/withUsbPrinterAttach.js` makes Android ask "Open GamotERP POS to handle
+  <printer>?" when a matching printer is attached; the owner ticks **"Always open"** (once per printer, on the tablet)
+  → Android grants the permission on every attach, boot included, and no dialog appears at print time. Without
+  "Always" (or for a printer the filter doesn't match) the per-print "Allow access" dialog still works. Opening the app
+  that way changes nothing (singleTask → `onNewIntent`, no data URI → no deep link / navigation). Never add a bare
+  class 255 or vendor-only filter entry for a vendor that also makes other devices (every one would prompt); add an
+  unmatched printer as a `vendor-id` + `product-id` pair (decimal).
 - **Never blocks selling:** no printer / unreachable → the on-screen receipt is the receipt (rule from the plan); a
   print error shows on the Receipt screen. The Expo Go preview has no module → "no printer support" in Settings.
 - Hidden on attendance-only terminals (no receipts there).
@@ -57,8 +67,11 @@ Core rules: ../../CLAUDE.md (read first). Paths are relative to the repo root (g
 2. Sell → the receipt prints automatically; a long item name and the branch address wrap inside 32 characters; ₱ prints
    as P; the paper is cut (or not, with "Don't cut").
 3. Switch the printer off and on, then reprint: it reconnects and prints once (no double receipt).
-4. USB (OTG): Find USB printers → Allow dialog → Test print; unplug / re-plug or restart the tablet → the next print
-   asks Allow again and prints.
+4. USB (OTG): plug the printer in → "Open GamotERP POS to handle …?" → tick "Always open" → OK (the app opens on the
+   screen it was on). Find USB printers → pick it (no Allow dialog) → Test print. Unplug / re-plug, then restart the
+   tablet with the printer attached → the next print prints with NO dialog. On the Sell screen with items in the cart,
+   re-plug → same screen, cart intact, only one GamotERP POS in Recents. A printer that doesn't bring up the
+   "Open …?" prompt isn't in the filter: it still prints via the Allow dialog (report its vendor:product id).
 5. LAN: Network → IP + 9100 → Save → Test print; a wrong IP shows "Could not reach the printer…" within ~5 s.
 6. 80 mm printer: paper 80 mm → 48-character receipt; try the characters-per-line override (e.g. 42) on a printer whose
    ruler wraps.

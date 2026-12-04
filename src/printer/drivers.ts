@@ -21,12 +21,18 @@ function nativeModule() {
   return PosPrinter;
 }
 
-/** The chosen USB printer as attached now: by deviceName, else by vendor + product id (deviceName changes on re-plug). */
+/**
+ * The chosen USB printer as attached now: by deviceName, else by vendor + product id (deviceName changes on re-plug).
+ * When the ids are saved, a deviceName match must have them too — after a re-plug another bulk device can get the
+ * printer's old /dev/bus/usb path.
+ */
 export async function findUsbPrinter(s: PrinterSettings): Promise<PosPrinterUsbDevice | null> {
   const list = await nativeModule().listUsbDevices();
+  const hasIds = s.usbVendorId !== null && s.usbProductId !== null;
+  const sameIds = (d: PosPrinterUsbDevice) => d.vendorId === s.usbVendorId && d.productId === s.usbProductId;
   return (
-    list.find((d) => d.deviceName === s.usbDeviceName) ??
-    list.find((d) => s.usbVendorId !== null && d.vendorId === s.usbVendorId && d.productId === s.usbProductId) ??
+    list.find((d) => d.deviceName === s.usbDeviceName && (!hasIds || sameIds(d))) ??
+    (hasIds ? list.find(sameIds) : undefined) ??
     null
   );
 }
@@ -101,7 +107,8 @@ export function createPrinterDriver(s: PrinterSettings): EscPosDriver | null {
         async () => {
           const device = await findUsbPrinter(s);
           if (!device) throw new Error('The USB printer is not plugged in.');
-          // USB permission is lost on re-plug / restart: the system dialog appears once more.
+          // Granted automatically on attach once the owner ticked "Always" (plugins/withUsbPrinterAttach.js);
+          // otherwise lost on re-plug / restart and the system dialog appears once more.
           if (!device.hasPermission && !(await nativeModule().requestUsbPermission(device.deviceName))) {
             throw new Error('USB permission for the printer was not given.');
           }
