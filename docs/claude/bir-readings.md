@@ -4,7 +4,7 @@ Plan: GamotERP `apps/pharma/docs/plans/bir-pos-accreditation.md` Phase 6 / G12 /
 `pos-offline-unlimited.md` §B (device journal) and §C (sync). Server rules being mirrored: `backend/src/lib/bir-readings.ts`
 (`BirReading`, `BirReadingFigures`), table `bir_z_readings` (+ `bir_z_reading_entries`).
 
-**v1 scope (Production Session 2026-12-05):** device journal + X / Z computed and printed from local data (offline),
+**App 1.7.0 (versionCode 7)** = this BIR tablet release (Phase 6 + §9 + printer driver). **v1 scope (Production Session 2026-12-05):** device journal + X / Z computed and printed from local data (offline),
 reprints journaled, and the reading ops below queued for the server. **C5 (the tablet correcting its own sale) is
 DROPPED for v1** — the web's Correct invoice (C1) corrects tablet sales; the tablet only prints `correction_note` when a
 receipt carries one.
