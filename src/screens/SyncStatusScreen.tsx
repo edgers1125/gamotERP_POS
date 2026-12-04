@@ -18,6 +18,8 @@ import type {
 import { businessDate } from '@shared/business-day';
 
 import type { RootStackParamList } from '../../App';
+import { isAttendanceOnlyTerminal } from '../attendance/attendanceKiosk';
+import { readingQueueSummary } from '../components/bir/readingQueue';
 import { errorMessage, formatAge, formatDateTime, shiftDate } from '../components/shell/format';
 import type { LocalSale } from '../contracts';
 import type { LicenseCode } from '../license/lease';
@@ -72,6 +74,8 @@ export function SyncStatusScreen(_props: Props) {
   const [rejected, setRejected] = useState<{ op: SyncOp; result: SyncOpResult }[]>([]);
   const [flagged, setFlagged] = useState<LocalSale[]>([]);
   const [loading, setLoading] = useState(false);
+  // No readings on an attendance-only tablet (no sales) — the BIR readings group is hidden there.
+  const [attendanceOnly, setAttendanceOnly] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -79,7 +83,8 @@ export function SyncStatusScreen(_props: Props) {
     setLoading(true);
     setError(null);
     try {
-      const [p, r] = await Promise.all([localStore.pendingCount(), localStore.rejectedOps()]);
+      const [p, r, b] = await Promise.all([localStore.pendingCount(), localStore.rejectedOps(), localStore.getBootstrap()]);
+      setAttendanceOnly(isAttendanceOnlyTerminal(b?.terminal));
       // Same clock as sold_at (corrected time), so the days listed are the sales' own business days.
       const today = businessDate(new Date((await serverClock.corrected().catch(() => ({ nowMs: Date.now() }))).nowMs));
       const days = Array.from({ length: EXCEPTION_DAYS }, (_, i) => shiftDate(today, -i));
@@ -178,6 +183,31 @@ export function SyncStatusScreen(_props: Props) {
           </View>
         ) : null}
       </Group>
+
+      {attendanceOnly ? null : (
+        <Group title="BIR readings">
+          <Line
+            label="Readings and reprints"
+            value={readingQueueSummary(status.readings)}
+            color={status.readings.rejected > 0 ? c.danger : status.readings.pending > 0 ? c.warning : c.success}
+          />
+          <Line label="Unsent" value={String(status.readings.pending)} />
+          <Line label="…waiting for earlier sales" value={String(status.readings.waiting)} />
+          <Line label="Rejected" value={String(status.readings.rejected)} color={status.readings.rejected > 0 ? c.danger : undefined} />
+          <Line label="Last error" value={status.readings.lastError ?? 'None'} color={status.readings.lastError ? c.danger : undefined} />
+          {status.readings.serverNotReady ? (
+            <View style={styles.groupBanner}>
+              <Banner
+                kind="info"
+                title="Waiting for the server to accept readings"
+                message={`The server can't receive BIR readings yet. They stay on this tablet and are retried every hour${
+                  status.readings.nextTryAt ? ` (next try ${formatDateTime(status.readings.nextTryAt)})` : ''
+                } — "Check in now" retries at once. Selling is not affected.`}
+              />
+            </View>
+          ) : null}
+        </Group>
+      )}
 
       <Group title={`Rejected by the server (${rejected.length})`}>
         {rejected.length === 0 ? (

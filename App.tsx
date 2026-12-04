@@ -37,6 +37,7 @@ import { initPrinter } from './src/printer/printerSettings';
 import type { SaleStackParamList } from './src/sale/navigation';
 import { AttendanceKioskScreen } from './src/screens/AttendanceKioskScreen';
 import { CashDrawerScreen } from './src/screens/CashDrawerScreen';
+import { BirReadingsScreen } from './src/screens/BirReadingsScreen';
 import { CashierLoginScreen } from './src/screens/CashierLoginScreen';
 import EnrollScreen from './src/screens/EnrollScreen';
 import { PaymentScreen } from './src/screens/PaymentScreen';
@@ -59,6 +60,7 @@ export type RootStackParamList = SaleStackParamList & {
   SalesToday: undefined;
   Refund: RefundParams;
   CashDrawer: undefined;
+  Readings: undefined;
   SyncStatus: undefined;
   Settings: undefined;
 };
@@ -102,12 +104,13 @@ const FONT_WAIT_MS = 3000;
 
 type Phase = { kind: 'loading' } | { kind: 'error'; message: string } | { kind: 'enroll' } | { kind: 'ready' };
 
-type Section = 'Sell' | 'Attendance' | 'SalesToday' | 'CashDrawer' | 'SyncStatus' | 'Settings';
+type Section = 'Sell' | 'Attendance' | 'SalesToday' | 'CashDrawer' | 'Readings' | 'SyncStatus' | 'Settings';
 const SECTIONS: { name: Section; label: string }[] = [
   { name: 'Sell', label: 'Sell' },
   { name: 'Attendance', label: 'Attendance' }, // only while the kiosk is ON (TopBar filters it)
   { name: 'SalesToday', label: 'Sales' },
   { name: 'CashDrawer', label: 'Cash drawer' },
+  { name: 'Readings', label: 'Readings' }, // BIR X / Z readings (never on an attendance-only tablet)
   { name: 'SyncStatus', label: 'Check-in' },
   { name: 'Settings', label: 'Settings' },
 ];
@@ -415,6 +418,7 @@ function MainStack({ onReEnroll, attendanceOnly = false }: { onReEnroll: () => P
             <Stack.Screen name="SalesToday" component={SalesTodayScreen} />
             <Stack.Screen name="Refund" component={RefundScreen} />
             <Stack.Screen name="CashDrawer" component={CashDrawerScreen} />
+            <Stack.Screen name="Readings" component={BirReadingsScreen} />
           </>
         )}
         <Stack.Screen name="Attendance" component={AttendanceKioskScreen} />

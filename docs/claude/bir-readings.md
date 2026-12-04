@@ -22,6 +22,10 @@ receipt carries one.
 | `src/db/localStore.ts` | `appendJournal` (inside the caller's transaction) + journaling in `recordSale` / `recordVoid` / drawer ops / `recordLocalRefund`; readings API (see "Screen API"); `readZState` (previous Z, closed-through day); reading op queue |
 | `src/sync/syncEngine.ts` | `pushReadings` (POST /pos/readings after the outbox), `SyncStatus.readings`, `checkClockChange` per cycle |
 | `src/api/client.ts` | `api.readings(ops)` |
+| `src/screens/BirReadingsScreen.tsx` | Top-bar section "Readings" (route `Readings`, App.tsx; not registered on attendance-only tablets): business-day chips (open days + today), X / Z preview (monospace, as printed; warnings, late documents), Print X / Print Z (Z: confirm dialog; disabled with the preview's `problem` shown), record → print (no printer / print error: recorded + shown on screen), past readings / reprints (View, Reprint → `recordReprint`), Verify journal, queue status. Never selling-blocked |
+| `src/components/bir/readingQueue.ts` | Pure wording: `readingQueueSummary(SyncStatus.readings)` (incl. "waiting for the server to accept readings"), `readingRowBadge` — used by the Readings and Check-in screens |
+| `src/screens/ReceiptScreen.tsx` `doPrint` | Every reprint (any print after the first, or opened with `reprint`) → `recordReprint({ document: 'RECEIPT', printedText })` BEFORE printing the returned lines |
+| `src/screens/SyncStatusScreen.tsx` | Check-in → "BIR readings" group: queue summary, unsent / waiting / rejected, last error, "Waiting for the server to accept readings" banner when `serverNotReady` (hidden on attendance-only tablets) |
 | `scripts/readings-selftest.ts` | sha256 vs Node, chain + tamper, sale figures, roles / identities / late / open days, GROSS chain + gapless counter, first-Z opening, server last_z, Z rules, text width, clock |
 
 ## Rules
@@ -56,7 +60,7 @@ receipt carries one.
 - **Drawer on a reading:** `cash_sales` = the drawer tally's cash sales NET of cash refunds paid back here, so
   `expected_cash = opening_float + cash_sales + cash_in − cash_out` holds on every row.
 
-## Screen API (for the Readings screen / Check-in — no screens built yet)
+## Screen API (used by BirReadingsScreen / Check-in / ReceiptScreen — see File map)
 
 - `localStore.readingDays()` → `{ today, openDays, lastZ, zClosedThrough }` — "Z needed for" list (oldest first), last Z.
 - `localStore.previewReading('X' | 'Z', { businessDate?, userId, widthChars })` → `{ body, lines, problem, warnings,
@@ -67,7 +71,7 @@ receipt carries one.
 - `localStore.listReadings({ type?, businessDate?, limit? })` → past X / Z / reprints (`printed_text`, `status`, `result`).
 - `localStore.recordReprint({ document: 'X_READING' | 'Z_READING' | 'RECEIPT', refClientUuid, printedText?, userId,
   widthChars })` → `{ payload, lines }` — X / Z: omit `printedText` (stored text under "REPRINT #n"); RECEIPT: pass the
-  reprinted receipt's text lines joined with "\n" (Receipt screen, when the other build wires it). `reprintCount(...)`.
+  reprinted receipt's text lines joined with "\n" (Receipt screen `doPrint`). `reprintCount(...)`.
 - `localStore.verifyJournal()` → `{ ok, checked, head, problem }` ("Verify journal" button); `journalSummary()`,
   `listJournal({ beforeSeq?, limit?, kind? })` for a journal viewer.
 - Check-in screen: `useSyncStatus((s) => s.readings)` → `{ pending, waiting, rejected, lastError, serverNotReady,

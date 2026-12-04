@@ -12,7 +12,8 @@ import { localStore } from '../db/localStore';
 import { customerDisplay } from '../display/customerDisplay';
 import { printer } from '../printer/printer';
 import { currentPrinterWidth, initPrinter, usePrinterSettings } from '../printer/printerSettings';
-import { useSyncStatus } from '../sync/syncEngine';
+import { syncEngine, useSyncStatus } from '../sync/syncEngine';
+import { useCashier } from '../auth/cashierSession';
 import { formatPeso } from '../sale/money';
 import { rxIssueTitle } from '../sale/prescription';
 import type { SaleStackParamList } from '../sale/navigation';
@@ -29,6 +30,7 @@ export function ReceiptScreen({ navigation, route }: ReceiptScreenProps) {
   const { clientUuid, reprint = false } = route.params;
   const data = usePosData();
   const sync = useSyncStatus();
+  const cashierId = useCashier((s) => s.cashier?.userId ?? null);
   const [sale, setSale] = useState<LocalSale | null | undefined>(undefined);
   const [logoUri, setLogoUri] = useState<string | null>(null);
   const [printerReady, setPrinterReady] = useState(false);
@@ -117,9 +119,24 @@ export function ReceiptScreen({ navigation, route }: ReceiptScreenProps) {
     setPrintError(null);
     try {
       // Every print after the first is a REPRINT (the builder marks it from printCount).
-      const printed = buildReceipt(sale, data.bootstrap, data.catalog, { logoUri, reprint: reprint || prints > 0 }).data;
+      const isReprint = reprint || prints > 0;
+      const printed = buildReceipt(sale, data.bootstrap, data.catalog, { logoUri, reprint: isReprint }).data;
       // Laid out for the chosen printer's width (58 mm → 32 / 80 mm → 48 characters, or its override).
-      await printer.printText(receiptTextLines(printed, currentPrinterWidth()));
+      const widthChars = currentPrinterWidth();
+      let lines = receiptTextLines(printed, widthChars);
+      if (isReprint) {
+        // BIR: a reprint is journaled + queued (REPRINT op) with the exact text BEFORE it prints (docs/claude/bir-readings.md).
+        const r = await localStore.recordReprint({
+          document: 'RECEIPT',
+          refClientUuid: sale.client_uuid,
+          printedText: lines.join('\n'),
+          userId: cashierId,
+          widthChars,
+        });
+        lines = r.lines;
+        syncEngine.syncNow().catch(() => undefined);
+      }
+      await printer.printText(lines);
       setPrints((n) => n + 1);
     } catch (e) {
       setPrintError(e instanceof Error ? e.message : 'Printing failed.');

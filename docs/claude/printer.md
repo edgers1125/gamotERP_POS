@@ -18,7 +18,9 @@ Core rules: ../../CLAUDE.md (read first). Paths are relative to the repo root (g
   `currentPrinterWidth`, Bluetooth permission (`ensureBluetoothPermission`), lists, `testPrint`
 - `src/components/settings/ReceiptPrinterSettings.tsx` — Settings → "Receipt printer" group;
   `src/components/settings/SettingsGroup.tsx` — the Settings `Group` / `Line` blocks
-- `src/sale/receipt.ts` `receiptTextLines(r, widthChars?)` — the text receipt; `src/screens/ReceiptScreen.tsx` prints it
+- `src/sale/receipt.ts` `receiptTextLines(r, widthChars?)` — the text receipt; `src/screens/ReceiptScreen.tsx` prints it (a reprint is
+  journaled first — `localStore.recordReprint`, docs/claude/bir-readings.md); `src/screens/BirReadingsScreen.tsx` prints
+  X / Z readings and their reprints with the same `printer.printText`
 - `scripts/printer-selftest.ts` — width, settings, encoding, the real receipt at 32 / 48 columns
 
 ## Rules
