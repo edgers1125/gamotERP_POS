@@ -277,7 +277,9 @@ export function SalesTodayScreen({ navigation }: Props) {
               onPress={() =>
                 navigation.navigate('Refund', {
                   batchId: row.server?.batch_id,
-                  invoiceNumber: row.server?.invoice_number ?? row.local?.invoice_number ?? undefined,
+                  invoiceNumber: row.server?.invoice_number ?? row.local?.invoice_number ?? row.server?.reference ?? undefined,
+                  // A server sale without an invoice number is an order slip (possibly another tablet's).
+                  orderSlip: (row.local ? isOrderSlipPayload(row.local.payload) : !!row.server && row.server.kind === 'SALE' && !row.server.invoice_number) || undefined,
                   saleClientUuid: row.local?.client_uuid ?? row.server?.client_uuid ?? undefined,
                 })
               }

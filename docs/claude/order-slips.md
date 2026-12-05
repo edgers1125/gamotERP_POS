@@ -14,7 +14,8 @@ in GamotERP `apps/pharma/docs/claude/pos-android.md` "Invoice mode (order slips)
 | `src/sale/receipt.ts` | `buildReceipt` (slip source from the payload + sync result + snapshot `birInvoiceNumber`), `receiptTextLines` (slip layout), `rememberSlipBirInvoiceNumber` |
 | `src/components/sale/ReceiptView.tsx` | on-screen slip layout (same sections as the text) |
 | `src/components/sale/SlipBirInvoiceDialog.tsx` | "BIR invoice no." dialog (PUT …/bir-invoice-number; online, password sign-in) |
-| `src/screens/SalesTodayScreen.tsx` | slip number in the list; "BIR invoice no." button on a synced local slip |
+| `src/screens/SalesTodayScreen.tsx` | slip number in the list; "BIR invoice no." button on a synced local slip; Refund passes `orderSlip` |
+| `src/screens/ReceiptScreen.tsx` | a slip's reprint is not journaled (`recordReprint` skipped) |
 | `src/screens/RefundScreen.tsx` | return slips (slip-return counter, `slip_ref`, sale by batch_id); BIR invoice return refused on a slip terminal |
 | `src/screens/SellScreen.tsx` / `SettingsScreen.tsx` / `BirReadingsScreen.tsx` / `SyncStatusScreen.tsx` / `ReceiptScreen.tsx` | "Order slips" banner (Sell, Readings) / read-only "Invoice mode" line (Settings) / slip number (Check-in list, receipt screen, thank-you) |
 | `src/api/client.ts` | `api.setSlipBirInvoiceNumber`, `api.refund` (slip fields) |
@@ -29,7 +30,7 @@ in GamotERP `apps/pharma/docs/claude/pos-android.md` "Invoice mode (order slips)
 - **Numbering:** a slip uses the tablet's OWN slip counter (meta, never reset or decreased; `invoice_seq` = that value);
   the BIR invoice / return counters NEVER move for a slip (the BIR series stays gapless across mode changes). The
   official `OS-<branch>-000001` comes back as `order_slip_number` at sync (shown on reprints, lists, Check-in).
-- **Out of BIR:** slips (and their voids / returns) are never journaled, never on an X / Z, never a reason for the
+- **Out of BIR:** slips (and their voids / returns / reprints) are never journaled (a slip reprint sends no REPRINT op), never on an X / Z, never a reason for the
   automatic Z; an ORDER_SLIP terminal makes no X / Z at all and no Z closes its selling day. Old queued readings still go
   out (the server rejects new ones from a slip terminal).
 - **Printed slip:** title "ORDER SLIP" / "ORDER SLIP — RETURN" with "NOT AN OFFICIAL INVOICE" large under it and again at
@@ -38,7 +39,8 @@ in GamotERP `apps/pharma/docs/claude/pos-android.md` "Invoice mode (order slips)
   (when recorded). Senior / PWD customer block stays.
 - **Refunds:** a return is always what its sale was. A slip's return needs the sale opened from Sales today (named by
   batch_id; must have synced); a BIR invoice's return is refused on an ORDER_SLIP terminal (server 409 too). Another
-  terminal's slip can't be refunded here (the server list carries no slip marker).
+  tablet's slip: Sales today marks a server sale with no invoice number as a slip (`RefundParams.orderSlip`). Submit
+  waits until the mode and the row's sale are loaded (never falls back to a BIR return number).
 - **BIR invoice no.:** optional, online + password sign-in, 1–40 chars, blank clears; kept on the slip's receipt snapshot.
 
 ## Device-only checks (owner)

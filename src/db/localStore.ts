@@ -2461,7 +2461,7 @@ export const localStore: LocalStore & LocalStoreExtras = {
       }
       for (const [no, uuid] of saleByNumber) if (!ops.has(uuid)) saleByNumber.delete(no);
       const replied = { journal: new Set<string>(), clientUuids: new Set<string>(), invoiceNumbers: new Set<string>() };
-      for (const r of rows(await conn.execute(`SELECT items_json FROM resend_replies WHERE status <> 'REJECTED'`))) {
+      for (const r of rows(await conn.execute(`SELECT items_json FROM resend_replies`))) {
         const items = jsonOrNull<{ journal?: string[]; client_uuids?: string[]; invoice_numbers?: string[] }>(r.items_json) ?? {};
         for (const u of items.journal ?? []) replied.journal.add(u);
         for (const u of items.client_uuids ?? []) replied.clientUuids.add(u);

@@ -36,7 +36,7 @@ import { Banner, Button, Card, Screen, TextField } from '../ui/components';
 import { makeStyles } from '../ui/brandTheme';
 import { spacing } from '../ui/theme';
 
-export type RefundParams = { batchId?: number; invoiceNumber?: string; saleClientUuid?: string } | undefined;
+export type RefundParams = { batchId?: number; invoiceNumber?: string; saleClientUuid?: string; orderSlip?: boolean } | undefined;
 
 type Props = NativeStackScreenProps<RootStackParamList, 'Refund'>;
 
@@ -80,6 +80,9 @@ export function RefundScreen({ route, navigation }: Props) {
   const [slipPrefix, setSlipPrefix] = useState<string | null>(null);
   const [terminalCode, setTerminalCode] = useState<string | null>(null);
   const [rowSale, setRowSale] = useState<{ slip: boolean; batchId: number | null } | null>(null);
+  // Mode + the row's sale must be known before a submit (else a slip could take a BIR return number).
+  const [modeLoaded, setModeLoaded] = useState(false);
+  const [rowLoaded, setRowLoaded] = useState(!fromRow.saleClientUuid);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<{ res: PosRefundResponse; seq: number; slipRef: string | null } | null>(null);
@@ -104,13 +107,18 @@ export function RefundScreen({ route, navigation }: Props) {
         setMode(invoiceModeOf(b));
         setSlipPrefix(orderSlipInfoOf(b)?.series_prefix || null);
         setTerminalCode(b?.terminal.code ?? null);
+        setModeLoaded(true);
       })
       .catch(() => undefined);
     if (fromRow.saleClientUuid) {
       localStore
         .getSale(fromRow.saleClientUuid)
-        .then((s) => alive && s && setRowSale({ slip: isOrderSlipPayload(s.payload), batchId: s.sync_result?.batch_id ?? null }))
-        .catch(() => undefined);
+        .then((s) => {
+          if (!alive) return;
+          if (s) setRowSale({ slip: isOrderSlipPayload(s.payload), batchId: s.sync_result?.batch_id ?? null });
+          setRowLoaded(true);
+        })
+        .catch(() => alive && setError('This sale could not be read on this tablet — try again.'));
     }
     return () => {
       alive = false;
@@ -135,8 +143,9 @@ export function RefundScreen({ route, navigation }: Props) {
     if (problem) return setError(problem);
     // Invoice mode: a return is always what its sale was (src/sale/orderSlip.ts).
     const fromThisRow = fromRow.batchId !== undefined && typed === (fromRow.invoiceNumber ?? '').trim();
-    const slipSale = fromThisRow && rowSale?.slip === true;
+    const slipSale = fromThisRow && (rowSale?.slip === true || fromRow.orderSlip === true);
     if (!pending) {
+      if (!modeLoaded || !rowLoaded) return setError('Still loading this terminal’s details — try again in a moment.');
       if (!slipSale && rowSale?.slip === true) return setError('This order slip has not reached the server yet — refund it once it has synced.');
       if (!slipSale && slipPrefix && typed.toUpperCase().startsWith(slipPrefix.toUpperCase())) {
         return setError('This is an order slip — open it from Sales today to refund it.');

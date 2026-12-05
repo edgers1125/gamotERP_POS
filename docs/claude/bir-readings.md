@@ -205,7 +205,9 @@ asks for what it lacks in a `PosResendRequest { client_uuids, invoice_numbers, j
   handling: `{ terminal_id, replied_at, journal_entries, not_on_device: { client_uuids, invoice_numbers } }`, entries
   exactly as stored (every field; the server recomputes the hash and verifies the op signature). No `hints` sent (optional).
 - **not_on_device** = asked for but not in this tablet's outbox / journal (a device gap; flagged by the server at once).
-- Never twice: an item already answered by an earlier (not REJECTED) RESEND_REPLY is not answered again (`items_json`).
+- Never twice: an item already answered by an earlier RESEND_REPLY (any status — a REJECTED reply stays visible, it is
+  not re-made each cycle) is not answered again (`items_json`). Re-sent ops' /pos/sync results are not applied to the
+  outbox (an op REJECTED locally stays REJECTED even if the server now records it — a manager sees it on Check-in).
 - RESEND_REPLY ops live in `resend_replies` (schema v8), are signed like any reading op, not journaled (not a
   document), and go out with the readings (`sendableReadingOps` appends them; same results / attempts handling). The
   server's per-entry `journal` outcomes are stored in `result_json`; nothing to retry.

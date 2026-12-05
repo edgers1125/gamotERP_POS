@@ -17,7 +17,7 @@ import { useCashier } from '../auth/cashierSession';
 import { formatPeso } from '../sale/money';
 import { rxIssueTitle } from '../sale/prescription';
 import type { SaleStackParamList } from '../sale/navigation';
-import { receiptNumberOf } from '../sale/orderSlip';
+import { isOrderSlipPayload, receiptNumberOf } from '../sale/orderSlip';
 import { buildReceipt, loadReceiptSnapshot, receiptTextLines, rememberBuyer, needsBuyerLookup } from '../sale/receipt';
 import { api } from '../api/client';
 import { receiptLogoUri } from '../sale/receiptAssets';
@@ -125,7 +125,8 @@ export function ReceiptScreen({ navigation, route }: ReceiptScreenProps) {
       // Laid out for the chosen printer's width (58 mm → 32 / 80 mm → 48 characters, or its override).
       const widthChars = currentPrinterWidth();
       let lines = receiptTextLines(printed, widthChars);
-      if (isReprint) {
+      // An order slip is not a BIR document: its reprint is never journaled / sent as a REPRINT reading op.
+      if (isReprint && !isOrderSlipPayload(sale.payload)) {
         // BIR: a reprint is journaled + queued (REPRINT op) with the exact text BEFORE it prints (docs/claude/bir-readings.md).
         const r = await localStore.recordReprint({
           document: 'RECEIPT',

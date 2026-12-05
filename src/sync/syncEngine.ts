@@ -448,7 +448,13 @@ const resendLastSent = new Map<string, number>();
 
 function noteResend(raw: unknown): void {
   const req = resendRequestOf(raw);
-  if (req) resendAsked.push(req);
+  if (!req) return;
+  resendAsked.push(req);
+  // Bounded while handling keeps failing: collapse into one merged (capped) request.
+  if (resendAsked.length > 20) {
+    const merged = mergeResendRequests(resendAsked);
+    resendAsked = merged ? [merged] : [];
+  }
 }
 
 async function handleResend(): Promise<boolean> {

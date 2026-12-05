@@ -77,7 +77,8 @@ export interface ResendDeviceFacts {
   returnNumbers: Set<string>;
   /** SALE journal entries by the sale's client_uuid. */
   saleEntries: Map<string, JournalEntry>;
-  /** Items already answered in an earlier RESEND_REPLY (never answered twice — the server: "nothing to retry"). */
+  /** Items already answered in an earlier RESEND_REPLY, whatever its status (never answered twice — the server: "nothing
+   * to retry"; a REJECTED reply is shown on its row, not re-made every cycle). */
   replied: { journal: Set<string>; clientUuids: Set<string>; invoiceNumbers: Set<string> };
 }
 
