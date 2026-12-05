@@ -4,7 +4,7 @@
 // unless the doc changes first. Pure types only.
 import type { PosClockReport } from '@pos-api/contract';
 
-export type PosReadingOpType = 'Z_READING' | 'X_READING' | 'REPRINT';
+export type PosReadingOpType = 'Z_READING' | 'X_READING' | 'REPRINT' | 'RESEND_REPLY';
 export type PosReadingEntryRole = 'SALE' | 'VOIDED_SALE' | 'REFUND' | 'LATE_VOID';
 
 export interface PosReadingFigures {
@@ -99,7 +99,38 @@ export interface PosReprintPayload {
   journal: { seq: number; hash: string };
 }
 
-export type PosReadingPayload = PosZReadingPayload | PosXReadingPayload | PosReprintPayload;
+// ---- W1b — self-healing reconciliation (server feature/bir-w1b-self-heal, contract.ts "W1b"; src/bir/resend.ts) -------
+/** What the server still needs for this terminal's Z-readings. Absent / all lists empty = nothing. */
+export interface PosResendRequest {
+  client_uuids: string[]; // ops named in a Z's entries the server never received (≤ 500) → re-send through POST /pos/sync
+  invoice_numbers: string[]; // numbers in a Z's ranges with no document on the server (≤ 500) → re-send the op that issued it
+  journal_client_uuids?: string[]; // SALE ops the server has with DIFFERENT amounts (≤ 100) → RESEND_REPLY journal_entries
+}
+
+/** A device journal entry exactly as stored (src/bir/journal.ts JournalEntry). */
+export interface PosResendJournalEntry {
+  seq: number;
+  kind: string;
+  created_at: string;
+  ref_client_uuid: string | null;
+  body: unknown;
+  printed_text: string | null;
+  prev_hash: string;
+  hash: string;
+}
+
+/** RESEND_REPLY (POST /pos/readings, same envelope / JWS / idempotency as the other reading ops). */
+export interface PosResendReplyPayload {
+  terminal_id: number;
+  replied_at: string;
+  journal_entries: PosResendJournalEntry[]; // ≤ 100
+  not_on_device: { client_uuids: string[]; invoice_numbers: string[] };
+  hints?: { client_uuid: string; lines: { is_vatable?: boolean; statutory_rate?: string | null; statutory_vat_exempt?: boolean }[] }[];
+}
+
+export type PosResendOutcome = 'REPLACED' | 'ALREADY_SAME' | 'BAD_HASH' | 'BAD_SIGNATURE' | 'NOT_THIS_SALE' | 'DIFFERENT_ITEMS' | 'NOT_REBUILT' | 'BLOCKED';
+
+export type PosReadingPayload = PosZReadingPayload | PosXReadingPayload | PosReprintPayload | PosResendReplyPayload;
 
 export interface PosReadingOp {
   client_uuid: string;
@@ -127,11 +158,16 @@ export interface PosReadingResult {
   id: number | null;
   exceptions: { kind: PosReadingExceptionKind; message: string }[];
   error: string | null;
+  // W1b, Z_READING (first answer only — not on a DUPLICATE): what the server still needs for that Z.
+  resend?: PosResendRequest;
+  // W1b, RESEND_REPLY: what the server did with each journal entry (shown; nothing to retry).
+  journal?: { client_uuid: string; outcome: PosResendOutcome; message: string }[];
 }
 
 export interface PosReadingsResponse {
   results: PosReadingResult[];
   server_time: string;
+  resend?: PosResendRequest; // W1b: everything still asked of this terminal's tablet (all its open Z-readings)
 }
 
 /** Bootstrap `terminal.bir.last_z` (additive; not in the shared contract yet) — the terminal's latest stored Z. */

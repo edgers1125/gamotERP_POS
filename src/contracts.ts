@@ -53,9 +53,11 @@ import type {
   PosReadingsResponse,
   PosReprintDocument,
   PosReprintPayload,
+  PosResendRequest,
   PosXReadingPayload,
   PosZReadingPayload,
 } from './bir/readingContract';
+import type { ResendDeviceFacts, ResendPlan, ResendSummary } from './bir/resend';
 import type { LateEntry, PreviousZ, ReadingBodyDraft, ZBodyDraft } from './bir/readings';
 import type { LicenseCode } from './license/lease';
 
@@ -292,6 +294,17 @@ export interface LocalStore {
   applyReadingResults(results: PosReadingResult[]): Promise<void>;
   markReadingAttempt(clientUuids: string[], error: string | null): Promise<void>;
   readingQueueStatus(): Promise<ReadingQueueStatus>;
+  // W1b resend (src/bir/resend.ts; docs/claude/bir-readings.md "W1b resend")
+  /** What this device has for a server resend request: outbox ops, invoice / return numbers, SALE journal entries,
+   * items already answered by an earlier RESEND_REPLY. */
+  resendFacts(req: PosResendRequest): Promise<ResendDeviceFacts>;
+  /** The signed ops to re-send through POST /pos/sync, EXACTLY as stored (outbox row; a SALE not in the outbox → its
+   * journal body). Never rebuilt, never re-signed. */
+  opsForResend(clientUuids: string[]): Promise<SyncOp[]>;
+  /** Signs + queues one RESEND_REPLY reading op for the plan (null when the plan needs no reply). */
+  queueResendReply(plan: ResendPlan): Promise<string | null>;
+  getResendSummary(): Promise<ResendSummary | null>;
+  saveResendSummary(s: ResendSummary): Promise<void>;
   // B7 "Export journal" (docs/claude/bir-readings.md "Journal export"; src/bir/journalExportService.ts). Never
   // selling-gated: works on a revoked / paused / locked tablet.
   /** Pins what a period's export holds: the contiguous journal seq run of the Manila days from … to, the readings of

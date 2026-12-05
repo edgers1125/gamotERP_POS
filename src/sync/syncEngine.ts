@@ -64,7 +64,8 @@ import {
   UNKNOWN_MIN_VERSION,
 } from '../db/policy';
 import { license } from '../license/license';
-import type { PosReadingResult } from '../bir/readingContract';
+import type { PosReadingResult, PosResendRequest } from '../bir/readingContract';
+import { dueForResend, mergeResendRequests, planResend, resendRequestOf } from '../bir/resend';
 import { runAutoZ, startAutoZSchedule, stopAutoZSchedule } from '../bir/autoZ';
 import { checkClockChange } from '../bir/clockWatch';
 import { realtime, type RealtimeConnection } from './realtime';
@@ -350,6 +351,7 @@ async function pushOutbox(): Promise<boolean> {
     // REJECTED results (incl. an op the server gave up on after repeated failures) are stored as REJECTED — out of
     // the PENDING queue, so the ops after them keep flowing.
     await localStore.applyResults(res.results);
+    noteResend((res as { resend?: unknown }).resend); // W1b (additive; an older server: absent)
     const answered = new Set(res.results.map((r) => r.client_uuid));
     const unanswered = uuids.filter((u) => !answered.has(u));
     if (unanswered.length) await localStore.markAttempt(unanswered, 'No result from the server for this op');
@@ -388,7 +390,10 @@ async function pushReadings(): Promise<boolean> {
     const uuids = ops.map((o) => o.client_uuid);
     let results: PosReadingResult[];
     try {
-      results = (await api.readings(ops)).results ?? [];
+      const res = await api.readings(ops);
+      results = res.results ?? [];
+      noteResend(res.resend);
+      for (const r of results) noteResend(r.resend);
     } catch (e) {
       const err = asApiError(e);
       if (err && READINGS_NOT_READY_STATUSES.includes(err.status)) {
@@ -432,6 +437,54 @@ async function pushReadings(): Promise<boolean> {
   return contacted;
 }
 
+// ---- W1b self-heal resend (src/bir/resend.ts; docs/claude/bir-readings.md "W1b resend") ------------------------------
+// The server asks (on /pos/sync, /pos/readings and bootstrap) for documents its copy of a tablet Z lacks or differs on.
+// Ops are re-sent through POST /pos/sync EXACTLY as stored (same uuid / payload / signature — the server answers
+// DUPLICATE when it has one); their results never change the outbox. Journal entries / device gaps go out as ONE
+// RESEND_REPLY reading op. Each op at most once an hour (the server repeats an open request); an item is never answered
+// twice by RESEND_REPLY. Never fails the cycle, never touches selling.
+let resendAsked: PosResendRequest[] = [];
+const resendLastSent = new Map<string, number>();
+
+function noteResend(raw: unknown): void {
+  const req = resendRequestOf(raw);
+  if (req) resendAsked.push(req);
+}
+
+async function handleResend(): Promise<boolean> {
+  const req = mergeResendRequests(resendAsked);
+  if (!req) {
+    resendAsked = [];
+    return false;
+  }
+  const plan = planResend(req, await localStore.resendFacts(req));
+  const due = dueForResend(plan.resend, resendLastSent, Date.now());
+  let resent = 0;
+  let contacted = false;
+  for (let i = 0; i < due.length; i += BATCH_SIZE) {
+    const ops = await localStore.opsForResend(due.slice(i, i + BATCH_SIZE));
+    if (!ops.length) continue;
+    const res = await api.sync(ops); // throws → the request stays in resendAsked, retried next cycle
+    contacted = true;
+    const now = Date.now();
+    for (const op of ops) resendLastSent.set(op.client_uuid, now);
+    resent += ops.length;
+    await applyServerFacts(res.server_counters, res.catalog_version);
+  }
+  const replyId = await localStore.queueResendReply(plan);
+  resendAsked = [];
+  if (resent || replyId) {
+    await localStore.saveResendSummary({
+      at: new Date().toISOString(),
+      resent,
+      notOnDevice: plan.notOnDevice.client_uuids.length + plan.notOnDevice.invoice_numbers.length,
+      journalSent: plan.journalEntries.length,
+    });
+  }
+  if (replyId) contacted = (await pushReadings().catch(() => false)) || contacted;
+  return contacted;
+}
+
 async function heartbeat(): Promise<void> {
   const p = await localStore.pendingCount();
   const hb = await api.heartbeat({ pending_ops: p.count, oldest_pending_at: p.oldestAt, app_version: APP_VERSION });
@@ -456,6 +509,7 @@ async function refreshBootstrapAndCatalog(force: boolean): Promise<void> {
     if (saved) setStatus({ lastSyncAt: new Date().toISOString() });
   });
   await applyMinAppVersion(b.terminal.min_app_version);
+  noteResend((b.terminal.bir as { resend?: unknown }).resend); // W1b (additive)
   await localStore.raiseCounters(b.server_counters);
   attendanceOnlyTerminal = isAttendanceOnlyTerminal(b.terminal) || b.catalog_version === ATTENDANCE_ONLY_CATALOG_VERSION;
   const have = await localStore.getCatalogVersion();
@@ -717,6 +771,8 @@ async function runCycle(): Promise<boolean> {
     if (!afterHeartbeat.updateRequired) contacted = (await pushOutbox()) || contacted;
     // BIR reading ops (X / Z / reprints): after the outbox, own queue + own error handling — never fails the cycle.
     if (!afterHeartbeat.updateRequired) contacted = (await pushReadings().catch(() => false)) || contacted;
+    // W1b: what the server asked for on this cycle's (and earlier) answers. Own error handling — never fails the cycle.
+    if (!afterHeartbeat.updateRequired) contacted = (await handleResend().catch(() => false)) || contacted;
     // Attendance punches (src/attendance/attendanceKiosk.ts): their own queue + multipart upload, oldest first.
     if (!afterHeartbeat.updateRequired) contacted = (await pushPunches()) || contacted;
     const now = await localStore.getFlags();

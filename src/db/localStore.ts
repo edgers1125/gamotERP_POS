@@ -42,6 +42,7 @@ import {
   type PosReadingResult,
   type PosReprintDocument,
   type PosReprintPayload,
+  type PosResendReplyPayload,
   type PosXReadingPayload,
   type PosZReadingPayload,
 } from '../bir/readingContract';
@@ -74,6 +75,7 @@ import {
 } from '../bir/readings';
 import { manilaDayEndIso, manilaDayStartIso, type ExportOp, type ExportReading } from '../bir/journalExport';
 import { readingTextLines, reprintTextLines } from '../bir/readingText';
+import { resendReplyPayload, type ResendSummary } from '../bir/resend';
 import type {
   EnrollmentState,
   JournalExportPlan,
@@ -157,6 +159,8 @@ const META_SERVER_REPORTED_THROUGH = 'bir_server_reported_through:';
 const META_Z_UNPRINTED = 'bir_z_unprinted';
 // B7 "Export journal": the last completed export (JSON { at, period }) — the 30-day reminder (Settings + Check-in).
 const META_LAST_JOURNAL_EXPORT = 'journal_last_export';
+// W1b resend: the last handling of a server resend request (JSON ResendSummary) — the quiet line on the Readings tab.
+const META_RESEND_SUMMARY = 'bir_resend_last';
 // Rows per page when streaming an export (never the whole journal in memory at once).
 const EXPORT_PAGE = 200;
 
@@ -2293,7 +2297,19 @@ export const localStore: LocalStore & LocalStoreExtras = {
             ORDER BY r.rowid LIMIT ?`,
           [lim],
         ),
-      ).map(readingOpFromRow),
+      )
+        .map(readingOpFromRow)
+        // W1b RESEND_REPLY ops (own table, schema v8) after the readings — they answer the server, nothing waits on them.
+        .concat(
+          rows(await conn.execute(`SELECT * FROM resend_replies WHERE status = 'PENDING' ORDER BY rowid LIMIT ?`, [lim])).map((r) => ({
+            client_uuid: str(r.client_uuid),
+            type: 'RESEND_REPLY' as const,
+            created_at: str(r.created_at),
+            payload: json<PosResendReplyPayload>(r.payload_json),
+            signature: str(r.signature),
+          })),
+        )
+        .slice(0, lim),
     );
   },
 
@@ -2305,6 +2321,10 @@ export const localStore: LocalStore & LocalStoreExtras = {
         for (const r of results) {
           await tx.execute(
             `UPDATE readings SET status = ?, result_json = ?, done_at = ?, last_error = ? WHERE client_uuid = ? AND status <> 'DONE'`,
+            [r.status === 'REJECTED' ? 'REJECTED' : 'DONE', JSON.stringify(r), now, r.error, r.client_uuid],
+          );
+          await tx.execute(
+            `UPDATE resend_replies SET status = ?, result_json = ?, done_at = ?, last_error = ? WHERE client_uuid = ? AND status <> 'DONE'`,
             [r.status === 'REJECTED' ? 'REJECTED' : 'DONE', JSON.stringify(r), now, r.error, r.client_uuid],
           );
         }
@@ -2323,9 +2343,109 @@ export const localStore: LocalStore & LocalStoreExtras = {
             `UPDATE readings SET attempts = attempts + 1, last_attempt_at = ?, last_error = ? WHERE client_uuid = ? AND status = 'PENDING'`,
             [now, error, id],
           );
+          await tx.execute(
+            `UPDATE resend_replies SET attempts = attempts + 1, last_attempt_at = ?, last_error = ? WHERE client_uuid = ? AND status = 'PENDING'`,
+            [now, error, id],
+          );
         }
       }),
     );
+  },
+
+  // ---- W1b resend (src/bir/resend.ts; docs/claude/bir-readings.md "W1b resend") ----------------------------------------
+  resendFacts(req) {
+    return withDb(async (conn) => {
+      const inList = async (sql: string, ids: string[]): Promise<Row[]> => {
+        const out: Row[] = [];
+        for (let i = 0; i < ids.length; i += 200) {
+          const part = ids.slice(i, i + 200);
+          if (part.length) out.push(...rows(await conn.execute(sql.replace('(?)', `(${part.map(() => '?').join(',')})`), part)));
+        }
+        return out;
+      };
+      const saleByNumber = new Map<string, string>();
+      for (const r of await inList('SELECT client_uuid, invoice_number FROM sales WHERE invoice_number IN (?)', req.invoice_numbers)) {
+        saleByNumber.set(str(r.invoice_number), str(r.client_uuid));
+      }
+      const returnNumbers = new Set(
+        (await inList('SELECT return_number FROM local_refunds WHERE return_number IN (?)', req.invoice_numbers)).map((r) => str(r.return_number)),
+      );
+      const wanted = [...new Set([...req.client_uuids, ...saleByNumber.values(), ...(req.journal_client_uuids ?? [])])];
+      const ops = new Map<string, { order: number; pending: boolean }>();
+      for (const r of await inList('SELECT id, client_uuid, status FROM outbox WHERE client_uuid IN (?)', wanted)) {
+        ops.set(str(r.client_uuid), { order: num(r.id), pending: str(r.status) === 'PENDING' });
+      }
+      const saleEntries = new Map<string, JournalEntry>();
+      for (const r of await inList(`SELECT * FROM journal WHERE kind = 'SALE' AND ref_client_uuid IN (?) ORDER BY seq`, wanted)) {
+        const e = journalFromRow(r);
+        if (e.ref_client_uuid && !saleEntries.has(e.ref_client_uuid)) saleEntries.set(e.ref_client_uuid, e);
+        // A SALE missing from the outbox (never expected — the outbox is never dropped) is still re-sendable from its
+        // journal body, exactly as signed (opsForResend); ordered after every outbox op.
+        if (e.ref_client_uuid && !ops.has(e.ref_client_uuid)) ops.set(e.ref_client_uuid, { order: 1e12 + e.seq, pending: false });
+      }
+      for (const [no, uuid] of saleByNumber) if (!ops.has(uuid)) saleByNumber.delete(no);
+      const replied = { journal: new Set<string>(), clientUuids: new Set<string>(), invoiceNumbers: new Set<string>() };
+      for (const r of rows(await conn.execute(`SELECT items_json FROM resend_replies WHERE status <> 'REJECTED'`))) {
+        const items = jsonOrNull<{ journal?: string[]; client_uuids?: string[]; invoice_numbers?: string[] }>(r.items_json) ?? {};
+        for (const u of items.journal ?? []) replied.journal.add(u);
+        for (const u of items.client_uuids ?? []) replied.clientUuids.add(u);
+        for (const n of items.invoice_numbers ?? []) replied.invoiceNumbers.add(n);
+      }
+      return { ops, saleByNumber, returnNumbers, saleEntries, replied };
+    });
+  },
+
+  opsForResend(clientUuids) {
+    return withDb(async (conn) => {
+      const out: SyncOp[] = [];
+      for (const uuid of clientUuids) {
+        const o = rows(await conn.execute('SELECT * FROM outbox WHERE client_uuid = ?', [uuid]))[0];
+        if (o) {
+          out.push(opFromRow(o));
+          continue;
+        }
+        const j = rows(await conn.execute(`SELECT * FROM journal WHERE kind = 'SALE' AND ref_client_uuid = ? ORDER BY seq LIMIT 1`, [uuid]))[0];
+        const body = j ? (journalFromRow(j).body as { client_uuid?: string; payload?: unknown; signature?: string }) : null;
+        if (j && body?.client_uuid === uuid && body.payload && typeof body.signature === 'string') {
+          out.push({ client_uuid: uuid, type: 'SALE', created_at: str(j.created_at), payload: body.payload as SyncOp['payload'], signature: body.signature });
+        }
+      }
+      return out;
+    });
+  },
+
+  async queueResendReply(plan) {
+    if (!plan.reply) return null;
+    return withDb(async (conn) => {
+      const enrollment = await readEnrollment(conn);
+      const terminal = await readTerminal(conn);
+      if (!enrollment || !terminal) return null;
+      const clientUuid = Crypto.randomUUID();
+      const createdAt = new Date().toISOString();
+      const payload = resendReplyPayload(terminal.id, createdAt, plan);
+      const signature = await jose.signOpPayload(payload);
+      const items = {
+        journal: plan.journalEntries.map((e) => e.ref_client_uuid).filter((u): u is string => !!u),
+        client_uuids: plan.notOnDevice.client_uuids,
+        invoice_numbers: plan.notOnDevice.invoice_numbers,
+      };
+      await conn.execute(
+        `INSERT INTO resend_replies (client_uuid, pos_terminal_id, device_id, created_at, payload_json, signature, items_json, status)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'PENDING')`,
+        [clientUuid, terminal.id, enrollment.device_id, createdAt, canonicalJson(payload), signature, JSON.stringify(items)],
+      );
+      emitLocalStoreEvent('changed');
+      return clientUuid;
+    });
+  },
+
+  async getResendSummary() {
+    return withDb(async (conn) => jsonOrNull<ResendSummary>(await readMeta(conn, META_RESEND_SUMMARY)));
+  },
+
+  async saveResendSummary(s) {
+    await withDb((conn) => conn.execute('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)', [META_RESEND_SUMMARY, JSON.stringify(s)]));
+    emitLocalStoreEvent('changed');
   },
 
   readingQueueStatus() {

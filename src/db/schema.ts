@@ -26,6 +26,7 @@
 //                       POST /pos/sync); one Z per business day per terminal, gapless z_counter
 //   z_reading_entries   (v6) which sale / refund each device Z reported, and as what (lib/bir-readings.ts roles)
 //   journal             (v7) rebuilt with kind EXPORT added (a completed "Export journal"); rows copied verbatim
+//   resend_replies      (v8) W1b RESEND_REPLY reading ops (POST /pos/readings) — own queue, sent with the readings
 //   local_refunds.return_number / device_id  (v6) the refund's printed return number + the device that made it
 //   attendance_punches / attendance_cache  (v4) attendance kiosk mode: the signed punch queue (+ photo files on disk)
 //                       and the kiosk's cached config / employee list (src/attendance/, CLAUDE.md "Attendance kiosk mode")
@@ -401,6 +402,30 @@ export const MIGRATIONS: Migration[] = [
        BEGIN SELECT RAISE(ABORT, 'The journal is append-only'); END`,
       `CREATE TRIGGER journal_no_delete BEFORE DELETE ON journal
        BEGIN SELECT RAISE(ABORT, 'The journal is append-only'); END`,
+    ],
+  },
+  {
+    // W1b self-heal (docs/claude/bir-readings.md "W1b resend"): RESEND_REPLY reading ops (POST /pos/readings) in their own
+    // queue — the readings table's type CHECK stays as is. Not journaled (not a document; a reply carries journal entries
+    // exactly as stored). items_json = what it answered (journal uuids, not-on-device ids) — never answered twice.
+    version: 8,
+    name: 'resend_replies',
+    statements: [
+      `CREATE TABLE resend_replies (
+         client_uuid      TEXT PRIMARY KEY NOT NULL,
+         pos_terminal_id  INTEGER NOT NULL,
+         device_id        INTEGER NOT NULL,
+         created_at       TEXT NOT NULL,
+         payload_json     TEXT NOT NULL,
+         signature        TEXT NOT NULL,
+         items_json       TEXT NOT NULL,
+         status           TEXT NOT NULL DEFAULT 'PENDING' CHECK (status IN ('PENDING', 'DONE', 'REJECTED')),
+         attempts         INTEGER NOT NULL DEFAULT 0,
+         last_error       TEXT,
+         last_attempt_at  TEXT,
+         result_json      TEXT,
+         done_at          TEXT
+       )`,
     ],
   },
 ];

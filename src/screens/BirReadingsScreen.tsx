@@ -10,6 +10,7 @@ import { ScrollView, Text, View } from 'react-native';
 import type { RootStackParamList } from '../../App';
 import { useCashier } from '../auth/cashierSession';
 import { runAutoZ } from '../bir/autoZ';
+import { resendSummaryText, type ResendSummary } from '../bir/resend';
 import type { ZApprover } from '../bir/zApproval';
 import { ManualZDialog } from '../components/bir/ManualZDialog';
 import { readingQueueSummary, readingRowBadge } from '../components/bir/readingQueue';
@@ -52,6 +53,7 @@ export function BirReadingsScreen(_props: Props) {
   const [previews, setPreviews] = useState<{ X: ReadingPreview | null; Z: ReadingPreview | null }>({ X: null, Z: null });
   const [history, setHistory] = useState<LocalReadingRow[]>([]);
   const [journal, setJournal] = useState<{ count: number } | null>(null);
+  const [resend, setResend] = useState<ResendSummary | null>(null);
   const [verify, setVerify] = useState<JournalVerifyResult | null>(null);
   const [shown, setShown] = useState<Shown>(null);
   const [notice, setNotice] = useState<Notice>(null);
@@ -73,16 +75,18 @@ export function BirReadingsScreen(_props: Props) {
       const d = await localStore.readingDays();
       const date = picked ?? d.openDays[0] ?? d.today;
       const widthChars = currentPrinterWidth();
-      const [x, z, h, j] = await Promise.all([
+      const [x, z, h, j, rs] = await Promise.all([
         localStore.previewReading('X', { businessDate: date, userId, widthChars }),
         localStore.previewReading('Z', { businessDate: date, userId, widthChars }),
         localStore.listReadings({ limit: 50 }),
         localStore.journalSummary(),
+        localStore.getResendSummary().catch(() => null),
       ]);
       setDays(d);
       setPreviews({ X: x, Z: z });
       setHistory(h);
       setJournal({ count: j.count });
+      setResend(rs);
       setLoadError(null);
     } catch (e) {
       setLoadError(errorMessage(e, 'The readings could not be computed.'));
@@ -280,6 +284,11 @@ export function BirReadingsScreen(_props: Props) {
           <Card title="Sending to the server" style={styles.gap}>
             <Text style={styles.body}>{readingQueueSummary(queue)}</Text>
             {queue.lastError ? <Text style={styles.errorText}>Last error: {queue.lastError}</Text> : null}
+            {resendSummaryText(resend) && resend ? (
+              <Text style={styles.caption}>
+                {resendSummaryText(resend)} ({formatDateTime(resend.at)})
+              </Text>
+            ) : null}
             <Text style={styles.caption}>Readings and reprints are kept on this tablet and sent in the background; they never stop selling.</Text>
           </Card>
 
