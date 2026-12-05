@@ -21,6 +21,7 @@ import { serverConfig } from '../config/serverConfig';
 import type { EnrollmentState } from '../contracts';
 import { localStore } from '../db/localStore';
 import { syncEngine, useSyncStatus } from '../sync/syncEngine';
+import { invoiceModeLabel, invoiceModeOf } from '../sale/orderSlip';
 import { ratePercentText, statutoryConfigOf, statutoryTypeLabel, STATUTORY_TYPES } from '../sale/statutory';
 import { Banner, Button, Screen } from '../ui/components';
 import { makeStyles, useThemeColors } from '../ui/brandTheme';
@@ -186,6 +187,11 @@ export function SettingsScreen({ onReEnroll }: Props) {
                 <Line label="Company" value={terminal.company.name} />
                 {attendanceOnly ? null : (
                   <>
+                    {/* Invoice mode (src/sale/orderSlip.ts): read-only — set only in the admin portal. */}
+                    <Line
+                      label="Invoice mode"
+                      value={invoiceModeOf(bootstrap) === 'ORDER_SLIP' ? `${invoiceModeLabel('ORDER_SLIP')} — not official invoices (set by the administrator)` : invoiceModeLabel('BIR_INVOICE')}
+                    />
                     <Line label="Invoice prefix" value={terminal.invoice_prefix} />
                     <Line label="MIN" value={terminal.bir.min ?? '—'} />
                     <Line label="Serial no." value={terminal.bir.serial_number ?? '—'} />

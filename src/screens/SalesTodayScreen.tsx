@@ -19,6 +19,9 @@ import { api } from '../api/client';
 import { localStore } from '../db/localStore';
 import { serverClock } from '../device/serverClock';
 import { formatPeso } from '../sale/money';
+import { documentNumberOf, isOrderSlipPayload } from '../sale/orderSlip';
+import { loadReceiptSnapshot } from '../sale/receipt';
+import { SlipBirInvoiceDialog, type SlipBirInvoiceTarget } from '../components/sale/SlipBirInvoiceDialog';
 import { useSyncStatus } from '../sync/syncEngine';
 import { Banner, Button, Screen } from '../ui/components';
 import { makeStyles, useThemeColors, type ThemeColors } from '../ui/brandTheme';
@@ -47,7 +50,8 @@ function mergeRows(local: LocalSale[], server: PosSaleRow[]): Row[] {
     return {
       key: `l:${l.client_uuid}`,
       kind: 'SALE',
-      invoice: s?.invoice_number ?? l.invoice_number,
+      // An order slip (src/sale/orderSlip.ts): the server's OS-… number once synced, else the tablet's slip ref.
+      invoice: s?.invoice_number ?? documentNumberOf(l),
       total: l.payload.totals.grand_total,
       soldAt: l.payload.sold_at,
       cashierName: s?.cashier.name ?? null,
@@ -143,6 +147,7 @@ export function SalesTodayScreen({ navigation }: Props) {
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [voidTarget, setVoidTarget] = useState<LocalSale | null>(null);
+  const [slipTarget, setSlipTarget] = useState<SlipBirInvoiceTarget | null>(null);
   const loadId = useRef(0);
 
   const load = useCallback(async () => {
@@ -244,6 +249,25 @@ export function SalesTodayScreen({ navigation }: Props) {
             />
           ) : null}
           {canVoid ? <Button title="Void" variant="danger" compact onPress={() => setVoidTarget(row.local)} /> : null}
+          {row.local && isOrderSlipPayload(row.local.payload) && !voided && (row.server?.batch_id ?? row.local.sync_result?.batch_id) ? (
+            <Button
+              title="BIR invoice no."
+              variant="ghost"
+              compact
+              disabled={!online}
+              onPress={() => {
+                const l = row.local!;
+                void loadReceiptSnapshot(l.client_uuid).then((snap) =>
+                  setSlipTarget({
+                    clientUuid: l.client_uuid,
+                    batchId: (row.server?.batch_id ?? l.sync_result?.batch_id)!,
+                    slipNumber: documentNumberOf(l),
+                    current: snap?.birInvoiceNumber ?? null,
+                  }),
+                );
+              }}
+            />
+          ) : null}
           {canOfferRefund ? (
             <Button
               title="Refund"
@@ -306,6 +330,7 @@ export function SalesTodayScreen({ navigation }: Props) {
         </View>
         {rows.length === 0 ? <Text style={styles.empty}>{loading ? 'Loading…' : 'No sales on this day.'}</Text> : rows.map(renderRow)}
       </View>
+      <SlipBirInvoiceDialog key={slipTarget?.clientUuid ?? 'none'} target={slipTarget} onClose={() => setSlipTarget(null)} onSaved={() => void load()} />
       <VoidDialog
         sale={voidTarget}
         onClose={() => setVoidTarget(null)}

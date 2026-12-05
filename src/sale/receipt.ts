@@ -30,6 +30,7 @@ import type { LocalSale } from '../contracts';
 import { localStore } from '../db/localStore';
 import { computePayloadTotals, payloadStatutoryCards, payloadStatutoryLines } from './totals';
 import { promosOf } from './promos';
+import { applyOrderSlip, isOrderSlipPayload, orderSlipNumberOf, orderSlipOf, type OrderSlipSource, type SalePayloadWithMode } from './orderSlip';
 import { toCents } from './money';
 
 export type { ReceiptData } from '@shared/receipt-layout';
@@ -55,6 +56,15 @@ export interface ReceiptSnapshot {
   // "Bill to company" (BIR Phase 1): the buyer as printed — name, address and the TIN used (the company's, or the one
   // typed at the sale). Absent = not billed to a company.
   buyer?: { name: string; address: string | null; tin: string | null } | null;
+  // Order slip (src/sale/orderSlip.ts): the BIR invoice no. the company issued for this slip, as last saved through
+  // PUT /pos/sales/:batch_id/bir-invoice-number (Sales today). Absent / null = none recorded here.
+  birInvoiceNumber?: string | null;
+}
+
+/** Records the BIR invoice no. of a slip on its snapshot (sales.receipt_json) so reprints show it. */
+export async function rememberSlipBirInvoiceNumber(clientUuid: string, value: string | null): Promise<void> {
+  const snap = (await loadReceiptSnapshot(clientUuid)) ?? { lines: [], customerName: null, paymentMethods: [] };
+  rememberReceiptSnapshot(clientUuid, { ...snap, birInvoiceNumber: value });
 }
 
 // Snapshots of recent sales (client_uuid → snapshot); also persisted on the sale row (sales.receipt_json).
@@ -189,13 +199,18 @@ export function buildReceipt(
   const holderName = statutory ? [statutory.first_name, statutory.middle_name, statutory.last_name].filter(Boolean).join(' ') : null;
   const clientName = snap?.customerName ?? holderName;
 
-  const source: ReceiptSource = {
+  // Order slip: the sale's OWN kind (its payload), never the terminal's mode now (src/sale/orderSlip.ts).
+  const slip: OrderSlipSource | null = isOrderSlipPayload(p)
+    ? { number: orderSlipNumberOf(sale.sync_result), deviceRef: (p as SalePayloadWithMode).slip_ref ?? null, birInvoiceNumber: snap?.birInvoiceNumber ?? null }
+    : null;
+  const source: ReceiptSource & { orderSlip?: OrderSlipSource | null } = {
+    ...(slip ? { orderSlip: slip } : {}),
     isReturn: false, // refunds are online-only and have no device receipt
     voided: !!sale.voided,
     printCount: opts.reprint ? 1 : 0,
     // The server's S-<branch>-<id>, known once the sale has synced.
     saleReference: sale.sync_result?.reference ?? null,
-    invoiceNumber: sale.invoice_number,
+    invoiceNumber: slip ? null : sale.invoice_number,
     createdAt: new Date(p.sold_at),
     companyName: terminal?.company.name ?? '—',
     branchAddress: terminal?.branch.address ?? '',
@@ -275,7 +290,7 @@ export function buildReceipt(
     }),
   };
 
-  const data = assembleReceipt(source, receiptLayoutSettingsOf(bootstrap, opts.logoUri), providerOf(bootstrap));
+  const data = applyOrderSlip(assembleReceipt(source, receiptLayoutSettingsOf(bootstrap, opts.logoUri), providerOf(bootstrap)), slip, false);
   return { data, errors: reconciliationErrors(source, data), offline: p.offline };
 }
 
@@ -320,6 +335,14 @@ export function receiptTextLines(r: ReceiptData, widthChars?: number): string[] 
   const rule = () => push('-'.repeat(w));
   const centered = (s: string) => (s ? wrap(s, w).forEach((l) => push(center(l, w))) : push(''));
   const banner = (s: string) => push('='.repeat(w), center(s.split('').join(' '), w), '='.repeat(w));
+  // A "large" line between rules: letter-spaced when it fits the width, else plain and wrapped (58 mm).
+  const bigBanner = (s: string) => {
+    const spaced = s.split('').join(' ');
+    push('='.repeat(w));
+    if (spaced.length <= w) push(center(spaced, w));
+    else centered(s);
+    push('='.repeat(w));
+  };
   const m = formatReceiptMoney;
   // Web item grid: 80 mm "1fr 6ch 10ch 11ch 2ch", 58 mm "1fr 7ch 9ch 10ch 2ch".
   const [qW, pW, aW, fW] = narrow ? [7, 9, 10, 2] : [6, 10, 11, 2];
@@ -344,6 +367,12 @@ export function receiptTextLines(r: ReceiptData, widthChars?: number): string[] 
     r.heading.custom_lines.forEach(centered);
   }
   rule();
+  // Order slip: the title with the disclaimer large right under it (shared receipt-layout `order_slip`).
+  const slip = orderSlipOf(r);
+  if (slip) {
+    centered(r.title_line);
+    bigBanner(slip.disclaimer);
+  }
   // 3. Sale type + customer type, POS + customer name
   push(...lr(r.sale_type_label, r.customer_type_label ?? '', w));
   if (r.terminal_label || r.customer_name) push(...lr(r.terminal_label ?? '', r.customer_name ?? '', w));
@@ -367,6 +396,14 @@ export function receiptTextLines(r: ReceiptData, widthChars?: number): string[] 
   if (r.cash_received !== null) push(...lr('Cash received', m(r.cash_received), w, col));
   if (r.change !== null) push(...lr('CHANGE', m(r.change), w, col));
   rule();
+  if (slip) {
+    // An order slip: its footer instead of the VAT declaration; its numbers instead of "Invoice No.".
+    push(...wrap(slip.footer, w));
+    rule();
+    if (slip.number) push(...lr('Order slip no.', slip.number, w));
+    push(...lr('Slip ref', slip.device_ref ?? '—', w));
+    if (slip.bir_invoice_number) push(...lr('BIR invoice no.', slip.bir_invoice_number, w));
+  } else {
   // 5. VAT declaration
   push(...lr('VAT Sales', m(r.vat.vat_sales), w, col));
   push(...lr('Non-VAT Sales (VAT-exempt)', m(r.vat.non_vat_sales), w, col));
@@ -380,13 +417,14 @@ export function receiptTextLines(r: ReceiptData, widthChars?: number): string[] 
   rule();
   // 6. Invoice No. + date/time (+ the server's Transaction No. once synced)
   push(...lr('Invoice No.', r.invoice_number ?? '—', w));
+  }
   push(...lr('Date', r.issued_at_display, w));
   if (r.sale_reference) push(...lr('Transaction No.', r.sale_reference, w));
   // "Cashier: X · Sold by: Y" (shared receipt-layout; null on an older snapshot without names).
   if (r.staff_line) push(...wrap(r.staff_line, w));
   rule();
-  // 7. Title line + messages
-  centered(r.title_line);
+  // 7. Title line + messages (an order slip printed its title at the top)
+  if (!slip) centered(r.title_line);
   if (r.not_valid_for_input_tax) centered(RECEIPT_NOT_VALID_FOR_INPUT_TAX);
   if (r.message_lines.length > 0) {
     push('');
@@ -425,6 +463,12 @@ export function receiptTextLines(r: ReceiptData, widthChars?: number): string[] 
     writeOn('Signature', null);
   }
   rule();
+  if (slip) {
+    // No POS provider / accreditation / PTU block on an order slip; the disclaimer again at the very bottom.
+    bigBanner(slip.disclaimer);
+    if (r.marks.reprint) push('', center('*** REPRINT ***', w));
+    return out;
+  }
   // 9. Other information (BIR), centred
   const pv = r.provider;
   centered('POS System Provider');

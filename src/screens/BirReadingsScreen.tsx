@@ -11,6 +11,7 @@ import type { RootStackParamList } from '../../App';
 import { useCashier } from '../auth/cashierSession';
 import { runAutoZ } from '../bir/autoZ';
 import { resendSummaryText, type ResendSummary } from '../bir/resend';
+import { ORDER_SLIP_NO_READINGS, invoiceModeOf } from '../sale/orderSlip';
 import type { ZApprover } from '../bir/zApproval';
 import { ManualZDialog } from '../components/bir/ManualZDialog';
 import { readingQueueSummary, readingRowBadge } from '../components/bir/readingQueue';
@@ -45,6 +46,12 @@ export function BirReadingsScreen(_props: Props) {
   const cashier = useCashier((s) => s.cashier);
   const userId = cashier?.userId ?? null;
   const queue = useSyncStatus((s) => s.readings);
+  // Invoice mode (src/sale/orderSlip.ts): an ORDER_SLIP terminal has no X / Z (past readings, reprints and the journal
+  // stay viewable).
+  const [slipMode, setSlipMode] = useState(false);
+  useEffect(() => {
+    void localStore.getBootstrap().then((b) => setSlipMode(invoiceModeOf(b) === 'ORDER_SLIP')).catch(() => undefined);
+  }, [queue]);
   const printerChosen = usePrinterSettings((s) => s.settings.connection !== 'NONE');
 
   const [days, setDays] = useState<ReadingDays | null>(null);
@@ -213,6 +220,7 @@ export function BirReadingsScreen(_props: Props) {
     <Screen title="BIR readings" refreshing={loading} onRefresh={() => void reload()}>
       {loadError ? <Banner kind="danger" message={loadError} style={styles.gap} /> : null}
       {notice ? <Banner kind={notice.kind} message={notice.message} style={styles.gap} /> : null}
+      {slipMode ? <Banner kind="info" title="Order slips" message={ORDER_SLIP_NO_READINGS} style={styles.gap} /> : null}
       {days?.autoZPostponed ? <Banner kind="warning" title="Automatic Z-reading waiting" message={days.autoZPostponed} style={styles.gap} /> : null}
       {days?.unprintedZ.map((z) => (
         <View key={z.client_uuid} style={[styles.ready, styles.gap]}>
@@ -263,14 +271,14 @@ export function BirReadingsScreen(_props: Props) {
                 variant="secondary"
                 onPress={() => void record('X')}
                 loading={busy === 'X'}
-                disabled={!selectedDate || (!!busy && busy !== 'X')}
+                disabled={slipMode || !selectedDate || (!!busy && busy !== 'X')}
                 style={styles.action}
               />
               <Button
                 title="Print Z-reading"
                 onPress={confirmZ}
                 loading={busy === 'Z'}
-                disabled={!selectedDate || !!zProblem || !cashier || (!!busy && busy !== 'Z')}
+                disabled={slipMode || !selectedDate || !!zProblem || !cashier || (!!busy && busy !== 'Z')}
                 style={styles.action}
               />
             </View>

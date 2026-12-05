@@ -4,7 +4,8 @@ Plan: GamotERP `apps/pharma/docs/plans/bir-pos-accreditation.md` Phase 6 / G12 /
 `pos-offline-unlimited.md` §B (device journal) and §C (sync). Server rules being mirrored: `backend/src/lib/bir-readings.ts`
 (`BirReading`, `BirReadingFigures`), table `bir_z_readings` (+ `bir_z_reading_entries`).
 
-**App 1.7.0 (versionCode 7)** = this BIR tablet release (Phase 6 + §9 + printer driver). **v1 scope (Production Session 2026-12-05):** device journal + X / Z computed and printed from local data (offline),
+**App 1.7.0 (versionCode 7)** = this BIR tablet release (Phase 6 + §9 + printer driver); **1.7.1 (vc 8)** adds the W1b
+resend (below) and invoice mode / order slips (`docs/claude/order-slips.md` — slips never reach the journal or a reading). **v1 scope (Production Session 2026-12-05):** device journal + X / Z computed and printed from local data (offline),
 reprints journaled, and the reading ops below queued for the server. **C5 (the tablet correcting its own sale) is
 DROPPED for v1** — the web's Correct invoice (C1) corrects tablet sales; the tablet only prints `correction_note` when a
 receipt carries one.
@@ -19,9 +20,10 @@ receipt carries one.
 | `src/bir/autoZ.ts` | App side of the automatic Z: `runAutoZ` (throttled 1 / min, `force` from the midnight timer) → `localStore.runAutoZ` → first print of each Z made when a printer is set up (→ `markReadingPrinted`); `startAutoZSchedule` / `stopAutoZSchedule` (midnight timer, started by `syncEngine.start`) |
 | `src/bir/zApproval.ts` | Manual-Z approval: `zApprovers` (= `exportApprovers`), `verifyZApprover` (offline PIN via `cashierSession.verifyPin`) |
 | `src/components/bir/ManualZDialog.tsx` | Print Z dialog: owner confirm text + approver chips + PIN → `onApproved(approver)` |
-| `src/bir/readingContract.ts` | The v1 contract types below (`PosReadingOp`, payloads, results) + `lastZOf` (lenient bootstrap `terminal.bir.last_z`). Delete once W1 puts them in `@pos-api/contract` |
+| `src/bir/readingContract.ts` | The v1 contract types below (`PosReadingOp`, payloads, results) + `lastZOf` (lenient bootstrap `terminal.bir.last_z`) + the W1b types (`PosResendRequest`, `PosResendReplyPayload`, `RESEND_REPLY`, result `resend` / `journal`). Delete once W1 / W1b are in `@pos-api/contract` on the backend's main |
+| `src/bir/resend.ts` | W1b PURE: `resendRequestOf` (lenient, caps 500 / 500 / 100), `mergeResendRequests`, `planResend` (re-send / still queued / returns issued online / not_on_device / journal entries; never answers an item twice), `resendReplyPayload` (entries exactly as stored), `dueForResend` (once an hour per op), `resendSummaryText` (Readings line). Self-test `scripts/resend-selftest.ts` |
 | `src/bir/clockChange.ts` / `clockWatch.ts` | §B8: pure set-clock / time-zone detection (wall vs monotonic, 5 min) / the runtime check the sync engine calls each cycle |
-| `src/db/schema.ts` v6 / v7 | v6: tables `journal` (append-only: UPDATE / DELETE triggers), `readings` (X / Z / reprints = their signed op queue), `z_reading_entries`; `local_refunds.return_number` / `device_id`. v7: `journal` rebuilt (rows copied verbatim, triggers re-created) so `kind` accepts `EXPORT` |
+| `src/db/schema.ts` v6 / v7 / v8 | v8: table `resend_replies` (W1b RESEND_REPLY ops — own queue, `items_json` = what each answered). v6: tables `journal` (append-only: UPDATE / DELETE triggers), `readings` (X / Z / reprints = their signed op queue), `z_reading_entries`; `local_refunds.return_number` / `device_id`. v7: `journal` rebuilt (rows copied verbatim, triggers re-created) so `kind` accepts `EXPORT` |
 | `src/bir/journalExport.ts` | B7 PURE: period / passphrase rules, `quickPeriods`, Manila day bounds, `buildExportManifest`, `exportDocumentChunks` (the document streamed as JSON text), `exportJournalBody` (EXPORT entry), `exportReminder` (30 days), `verifyExportDocument` |
 | `src/bir/journalExportService.ts` | B7 app side: the manager gate (`exportApprovers`, `verifyExportApprover`), `runJournalExport` (plan → SAF save-as → native writer page by page → EXPORT entry), `journalExportReminderText` |
 | `modules/pos-export/` | Local Expo module (Kotlin, no deps): `createDocument` (SAF ACTION_CREATE_DOCUMENT via `OnActivityResult`), GERPJX1 writer `beginEncryptedFile` / `writeText` / `finish` (bytes + file sha256) / `abort` (deletes the partial file); B6 `freeBytes` / `totalBytes` (StatFs on `filesDir` — the DB's volume) |
@@ -32,10 +34,10 @@ receipt carries one.
 | `scripts/storage-selftest.ts` | B6 self-test (thresholds, growth window, wording, storage-full error mapping) |
 | `src/components/bir/JournalExportReminder.tsx` | The 30-day reminder banner on Settings + Check-in (hidden on attendance-only tablets) |
 | `scripts/journalExportFormat.ts` / `journal-export-decrypt.ts` / `journal-export-selftest.ts` | The GERPJX1 format in Node (twin of the Kotlin writer) / the office decrypt + verify tool / the self-test (59 checks) |
-| `src/db/localStore.ts` | `appendJournal` (inside the caller's transaction) + journaling in `recordSale` / `recordVoid` / drawer ops / `recordLocalRefund`; readings API (see "Screen API"); `readZState` (previous Z, closed-through day, server-reported floor from meta `bir_server_reported_through:<terminalId>`); `recordReading` (X / MANUAL Z) and `runAutoZ` (AUTO_MIDNIGHT Zs) build + store (`storeReading`) in ONE `withDb` scope under `counterLock`; `readActivityDays` (light candidates); unprinted Zs in meta `bir_z_unprinted` (`markReadingPrinted`); reading op queue; B6 `journalStats` (count, text bytes, first entry, entries since) |
-| `src/sync/syncEngine.ts` | `pushReadings` (POST /pos/readings after the outbox; a SERVER_Z_EXISTS result → bootstrap re-read for `last_z`), `SyncStatus.readings`, `checkClockChange` + `runAutoZ` per cycle (offline too), midnight timer start / stop |
+| `src/db/localStore.ts` | `appendJournal` (inside the caller's transaction) + journaling in `recordSale` / `recordVoid` / drawer ops / `recordLocalRefund`; readings API (see "Screen API"); `readZState` (previous Z, closed-through day, server-reported floor from meta `bir_server_reported_through:<terminalId>`); `recordReading` (X / MANUAL Z) and `runAutoZ` (AUTO_MIDNIGHT Zs) build + store (`storeReading`) in ONE `withDb` scope under `counterLock`; `readActivityDays` (light candidates); unprinted Zs in meta `bir_z_unprinted` (`markReadingPrinted`); reading op queue (+ W1b RESEND_REPLY rows from `resend_replies`, after the readings); W1b `resendFacts` / `opsForResend` / `queueResendReply` / resend summary (meta `bir_resend_last`); `NOT_SLIP_SQL` keeps order slips out of every reading query; B6 `journalStats` (count, text bytes, first entry, entries since) |
+| `src/sync/syncEngine.ts` | `pushReadings` (POST /pos/readings after the outbox; a SERVER_Z_EXISTS result → bootstrap re-read for `last_z`), W1b `noteResend` (from /pos/sync, /pos/readings results + response, bootstrap) + `handleResend` (after `pushReadings`, own error handling), `SyncStatus.readings`, `checkClockChange` + `runAutoZ` per cycle (offline too), midnight timer start / stop |
 | `src/api/client.ts` | `api.readings(ops)` |
-| `src/screens/BirReadingsScreen.tsx` | Top-bar section "Readings" (route `Readings`, App.tsx; not registered on attendance-only tablets): business-day chips (open days + today), X / Z preview (monospace, as printed; warnings, late documents), Print X / Print Z (Z: `ManualZDialog` confirm + manager / owner PIN; disabled with the preview's `problem` shown), record → print (no printer / print error: recorded + shown on screen), "Z of <date> ready to print" rows (first print → `markReadingPrinted`), "Automatic Z-reading waiting" banner (`autoZPostponed`), runs `runAutoZ` on focus, past readings / reprints (View, Reprint → `recordReprint`), Verify journal, queue status. Never selling-blocked |
+| `src/screens/BirReadingsScreen.tsx` | Top-bar section "Readings" (route `Readings`, App.tsx; not registered on attendance-only tablets; an ORDER_SLIP terminal: "Order slips" banner, Print X / Z disabled; "Sending to the server" card shows the quiet W1b line "Server check: Re-sent N documents…"): business-day chips (open days + today), X / Z preview (monospace, as printed; warnings, late documents), Print X / Print Z (Z: `ManualZDialog` confirm + manager / owner PIN; disabled with the preview's `problem` shown), record → print (no printer / print error: recorded + shown on screen), "Z of <date> ready to print" rows (first print → `markReadingPrinted`), "Automatic Z-reading waiting" banner (`autoZPostponed`), runs `runAutoZ` on focus, past readings / reprints (View, Reprint → `recordReprint`), Verify journal, queue status. Never selling-blocked |
 | `src/components/bir/readingQueue.ts` | Pure wording: `readingQueueSummary(SyncStatus.readings)` (incl. "waiting for the server to accept readings"), `readingRowBadge` — used by the Readings and Check-in screens |
 | `src/screens/ReceiptScreen.tsx` `doPrint` | Every reprint (any print after the first, or opened with `reprint`) → `recordReprint({ document: 'RECEIPT', printedText })` BEFORE printing the returned lines |
 | `src/screens/SyncStatusScreen.tsx` | Check-in → "BIR readings" group: queue summary, unsent / waiting / rejected, last error, "Waiting for the server to accept readings" banner when `serverNotReady` (hidden on attendance-only tablets) |
@@ -184,6 +186,35 @@ readings[], unsynced: { outbox[], readings[] } }` (`src/bir/journalExport.ts` he
   Settings "Storage" line ("N GB free · about N days of journal"). A sale whose write fails with SQLITE_FULL /
   "database or disk is full" / disk I/O error is not made (`recordSale` is one transaction); `checkout.ts` rethrows it as
   `STORAGE_FULL_MESSAGE`, shown on the Payment screen.
+
+## W1b resend (self-healing reconciliation, owner 2026-12-05) — built in 1.7.1
+
+Server: GamotERP `feature/bir-w1b-self-heal`, contract.ts "W1b", plan `bir-pos-accreditation.md` "W1b". Owner rule: the
+tablet's journal is the legal source of truth for its own invoices. The server diffs each tablet Z against its copy and
+asks for what it lacks in a `PosResendRequest { client_uuids, invoice_numbers, journal_client_uuids? }` on
+`PosReadingResult.resend` (that Z), `PosReadingsResponse.resend` (all open), `SyncResponse.resend` and bootstrap
+`terminal.bir.resend` (absent / empty = nothing).
+
+- **client_uuids / invoice_numbers** → the op that created each is re-sent through `POST /pos/sync` EXACTLY as stored
+  (outbox row: same uuid, payload, signature; a SALE missing from the outbox — never expected — from its journal body).
+  Never rebuilt, never re-signed; the server answers DUPLICATE when it has it. The results are NOT applied to the
+  outbox (its state stays what the normal flow set). An op still PENDING is left to the normal queue. Each op at most
+  once an hour (the server repeats an open request on every answer). A return number asked for → nothing to re-send
+  (refunds are online-only: the server recorded it first) — logged only.
+- **journal_client_uuids** (SALE ops the server has with different amounts) → ONE `RESEND_REPLY` reading op per
+  handling: `{ terminal_id, replied_at, journal_entries, not_on_device: { client_uuids, invoice_numbers } }`, entries
+  exactly as stored (every field; the server recomputes the hash and verifies the op signature). No `hints` sent (optional).
+- **not_on_device** = asked for but not in this tablet's outbox / journal (a device gap; flagged by the server at once).
+- Never twice: an item already answered by an earlier (not REJECTED) RESEND_REPLY is not answered again (`items_json`).
+- RESEND_REPLY ops live in `resend_replies` (schema v8), are signed like any reading op, not journaled (not a
+  document), and go out with the readings (`sendableReadingOps` appends them; same results / attempts handling). The
+  server's per-entry `journal` outcomes are stored in `result_json`; nothing to retry.
+- Never fails a sync cycle, never touches selling. UI: only the quiet line on Readings → "Sending to the server".
+- Order slips are not in W1 reconciliation (server excludes them) — a slip is never asked for.
+- **Test on a device / against the W1b server** (not testable here): make sales offline, sync; on the server delete one
+  synced sale's document (or alter its amounts) → print a Z → next cycle: Readings shows "Server check: Re-sent 1
+  document" (or "sent 1 journal entry"); the server shows DUPLICATE / REPLACED; a number the tablet never issued comes
+  back as not on this tablet; repeated answers don't re-send within the hour.
 
 ## Reading sync contract (v1, 2026-12-05) — for the server builder (W1)
 

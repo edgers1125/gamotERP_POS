@@ -9,6 +9,7 @@
 // every size is scaled by the same factor, so proportions match the web receipt exactly.
 import { useEffect, useState, type ReactNode } from 'react';
 import { Image, StyleSheet, Text, View, type StyleProp, type TextStyle, type ViewStyle } from 'react-native';
+import { orderSlipOf } from '../../sale/orderSlip';
 import { RECEIPT_NOT_VALID_FOR_INPUT_TAX, formatReceiptMoney, receiptPaperWidthMm, type ReceiptData, type ReceiptFontKey } from '@shared/receipt-layout';
 import { fontFamily } from '../../ui/theme';
 
@@ -31,6 +32,7 @@ function fontsFor(key: ReceiptFontKey): Fonts {
 }
 
 export function ReceiptView({ data }: { data: ReceiptData }) {
+  const slip = orderSlipOf(data);
   const { settings, marks } = data;
   const narrow = receiptPaperWidthMm(settings.paper_width) === 58;
   const fs = pt(narrow ? 7.2 : 8.6); // the receipt's base font size (1em)
@@ -122,6 +124,14 @@ export function ReceiptView({ data }: { data: ReceiptData }) {
 
       <Divider />
 
+      {/* Order slip (src/sale/orderSlip.ts): the title with the disclaimer large right under it. */}
+      {slip ? (
+        <View style={{ marginBottom: 1.5 * MM }}>
+          <Center style={[bold, em(1.12), { letterSpacing: 0.04 * fs * 1.12 }]}>{data.title_line}</Center>
+          <Center style={[bold, em(1.2)]}>{slip.disclaimer}</Center>
+        </View>
+      ) : null}
+
       {/* 3. Sale type + POS + customer type */}
       <Row label={data.sale_type_label} value={data.customer_type_label ?? ''} isBold />
       {data.terminal_label || data.customer_name ? <Row label={data.terminal_label ?? ''} value={data.customer_name ?? ''} /> : null}
@@ -180,6 +190,17 @@ export function ReceiptView({ data }: { data: ReceiptData }) {
 
       <Divider />
 
+      {slip ? (
+        <>
+          {/* Order slip: its footer instead of the VAT declaration; its numbers instead of "Invoice No.". */}
+          <T style={small}>{slip.footer}</T>
+          <Divider />
+          {slip.number ? <Row label="Order slip no." value={slip.number} isBold /> : null}
+          <Row label="Slip ref" value={slip.device_ref ?? '—'} isBold={!slip.number} />
+          {slip.bir_invoice_number ? <Row label="BIR invoice no." value={slip.bir_invoice_number} /> : null}
+        </>
+      ) : (
+        <>
       {/* 5. VAT declaration */}
       <View style={padRight(3)}>
         <Row label="VAT Sales" value={m(data.vat.vat_sales)} />
@@ -197,6 +218,8 @@ export function ReceiptView({ data }: { data: ReceiptData }) {
 
       {/* 6. Invoice No. + date/time + the system's transaction number */}
       <Row label="Invoice No." value={data.invoice_number ?? '—'} isBold />
+        </>
+      )}
       <Row label="Date" value={data.issued_at_display} />
       {data.sale_reference ? <Row label="Transaction No." value={data.sale_reference} text={small} /> : null}
       {/* Who rang it up · who it is credited to (mirrors the web's SalesReceipt). */}
@@ -205,7 +228,7 @@ export function ReceiptView({ data }: { data: ReceiptData }) {
       <Divider />
 
       {/* 7. Title line + messages */}
-      <Center style={[bold, em(1.05), { letterSpacing: 0.04 * fs * 1.05 }]}>{data.title_line}</Center>
+      {slip ? null : <Center style={[bold, em(1.05), { letterSpacing: 0.04 * fs * 1.05 }]}>{data.title_line}</Center>}
       {data.not_valid_for_input_tax ? <Center style={[bold, { marginTop: 1 * MM }]}>{RECEIPT_NOT_VALID_FOR_INPUT_TAX}</Center> : null}
       {data.message_lines.length > 0 ? (
         <View style={{ marginTop: 1.5 * MM }}>
@@ -245,7 +268,10 @@ export function ReceiptView({ data }: { data: ReceiptData }) {
 
       <Divider />
 
-      {/* 9. Other information (BIR) */}
+      {/* 9. Other information (BIR) — none on an order slip: the disclaimer again instead. */}
+      {slip ? (
+        <Center style={[bold, em(1.2)]}>{slip.disclaimer}</Center>
+      ) : (
       <View>
         <Center style={[small, bold, { marginBottom: 0.8 * MM }]}>POS System Provider</Center>
         <Center style={small}>{dash(data.provider.name)}</Center>
@@ -261,6 +287,7 @@ export function ReceiptView({ data }: { data: ReceiptData }) {
         {/* validity_note: always null since BIR plan §9 (2026-12-04); printed only when an old payload carries one. */}
         {data.provider.validity_note ? <Center style={[small, bold, { marginTop: 1.5 * MM }]}>{data.provider.validity_note}</Center> : null}
       </View>
+      )}
 
       {marks.reprint ? <Center style={[bold, { letterSpacing: 0.25 * fs, marginTop: 2.5 * MM }]}>*** REPRINT ***</Center> : null}
     </View>

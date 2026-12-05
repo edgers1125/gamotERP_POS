@@ -41,7 +41,6 @@ import type {
   PosBrand,
   PosLicense,
   PosLicensePublicKey,
-  PosRefundRequest,
   PosRefundResponse,
   PosSaleRow,
   PosStockRow,
@@ -63,6 +62,7 @@ import { deviceKey } from '../device/deviceKey';
 import { jose } from '../device/jose';
 import { serverClock } from '../device/serverClock';
 import { emitLicenseSignal } from '../license/licenseEvents';
+import type { PosSlipBirInvoiceResponse } from '../sale/orderSlip';
 
 const DEFAULT_TIMEOUT_MS = 20_000;
 const LONG_TIMEOUT_MS = 60_000; // catalog download, sync batches, enrollment (key generation + Play Integrity)
@@ -108,7 +108,7 @@ function emitLicenseFromResponse(spec: RequestSpec, body: unknown): void {
 }
 
 interface RequestSpec {
-  method: 'GET' | 'POST' | 'PATCH';
+  method: 'GET' | 'POST' | 'PATCH' | 'PUT';
   path: string; // e.g. "/pos/bootstrap"
   query?: Record<string, string | undefined>;
   body?: unknown;
@@ -438,8 +438,17 @@ export const api: PosApi = {
     return send<PosReadingsResponse>({ method: 'POST', path: '/pos/readings', body, auth: 'device', timeoutMs: LONG_TIMEOUT_MS });
   },
 
-  async refund(input: PosRefundRequest) {
+  async refund(input) {
     return send<PosRefundResponse>({ method: 'POST', path: '/pos/refunds', body: input, auth: 'cashier', timeoutMs: LONG_TIMEOUT_MS });
+  },
+
+  async setSlipBirInvoiceNumber(batchId, birInvoiceNumber) {
+    return send<PosSlipBirInvoiceResponse>({
+      method: 'PUT',
+      path: `/pos/sales/${encodeURIComponent(String(batchId))}/bir-invoice-number`,
+      body: { bir_invoice_number: birInvoiceNumber },
+      auth: 'cashier',
+    });
   },
 
   async heartbeat(input: HeartbeatRequest) {

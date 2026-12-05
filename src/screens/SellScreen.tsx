@@ -36,6 +36,7 @@ import { TotalsSummary } from '../components/sale/TotalsSummary';
 import { Chip } from '../components/sale/ui';
 import { DrawerGateBanner } from '../components/drawer/DrawerGateBanner';
 import { StorageBanner } from '../components/bir/StorageBanner';
+import { invoiceModeLabel, invoiceModeOf } from '../sale/orderSlip';
 import { useDrawerGate } from '../drawer/useCashDrawer';
 
 /** Window width from which the search and the cart sit side by side. */
@@ -291,6 +292,10 @@ export function SellScreen({ navigation }: SellScreenProps) {
       {!blocked ? <DrawerGateBanner gate={drawer} style={styles.banner} /> : null}
       {/* B6 storage capacity warning — informational, never blocks (docs/claude/bir-readings.md "Storage check"). */}
       {!blocked ? <StorageBanner style={styles.banner} /> : null}
+      {/* Invoice mode chip (read-only, src/sale/orderSlip.ts): shown only when this terminal prints order slips. */}
+      {invoiceModeOf(data.bootstrap) === 'ORDER_SLIP' ? (
+        <Banner kind="info" title={invoiceModeLabel('ORDER_SLIP')} message="This terminal prints order slips — not official invoices." style={styles.banner} />
+      ) : null}
       {!blocked && data.error ? <Banner kind="warning" message={data.error} style={styles.banner} /> : null}
       {!sync.online && !blocked ? (
         <Banner kind="warning" message="Offline — sales are saved on this device and sent when the connection is back." style={styles.banner} />

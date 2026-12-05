@@ -76,6 +76,7 @@ import {
 import { manilaDayEndIso, manilaDayStartIso, type ExportOp, type ExportReading } from '../bir/journalExport';
 import { readingTextLines, reprintTextLines } from '../bir/readingText';
 import { resendReplyPayload, type ResendSummary } from '../bir/resend';
+import { ORDER_SLIP_NO_READINGS, documentFields, invoiceModeOf, isOrderSlipPayload, slipRef, type SalePayloadWithMode } from '../sale/orderSlip';
 import type {
   EnrollmentState,
   JournalExportPlan,
@@ -161,6 +162,10 @@ const META_Z_UNPRINTED = 'bir_z_unprinted';
 const META_LAST_JOURNAL_EXPORT = 'journal_last_export';
 // W1b resend: the last handling of a server resend request (JSON ResendSummary) — the quiet line on the Readings tab.
 const META_RESEND_SUMMARY = 'bir_resend_last';
+// Invoice mode (src/sale/orderSlip.ts): the tablet's OWN order-slip counters (next value; absent = 1). Never reset, never
+// decreased; the BIR invoice / return counters never move for a slip.
+const META_ORDER_SLIP_NEXT = 'order_slip_next';
+const META_ORDER_SLIP_RETURN_NEXT = 'order_slip_return_next';
 // Rows per page when streaming an export (never the whole journal in memory at once).
 const EXPORT_PAGE = 200;
 
@@ -578,7 +583,8 @@ async function readZState(conn: Conn): Promise<{
   return {
     terminal,
     ...resolved,
-    zClosedThrough: zClosedThroughOf(manualDay ? [{ business_date: manualDay, trigger: 'MANUAL' }] : [], server?.business_date ?? null),
+    // An ORDER_SLIP terminal sells slips — not BIR documents — so no Z closes its selling day.
+    zClosedThrough: invoiceModeOf(bootstrap) === 'ORDER_SLIP' ? null : zClosedThroughOf(manualDay ? [{ business_date: manualDay, trigger: 'MANUAL' }] : [], server?.business_date ?? null),
   };
 }
 
@@ -588,6 +594,13 @@ async function readUnprintedZ(conn: TxLike): Promise<string[]> {
   const list = r ? jsonOrNull<unknown>(r.value) : null;
   return Array.isArray(list) ? list.filter((x): x is string => typeof x === 'string') : [];
 }
+
+/**
+ * Order slips (src/sale/orderSlip.ts) are not BIR documents: never on an X / Z, never a reason for the automatic Z.
+ * `s` = the sale row (NULL for a refund of a sale not rung up here → kept). The payload is canonical JSON (no
+ * whitespace; quotes inside string values escaped), so this marker only matches the document_type key itself.
+ */
+const NOT_SLIP_SQL = `(s.payload_json IS NULL OR instr(s.payload_json, '"document_type":"ORDER_SLIP"') = 0)`;
 
 /** Activity days for the automatic Z — light candidates (no payloads priced). */
 async function readActivityDays(conn: Conn, z: { previousZ: PreviousZ | null; serverReportedThrough: string | null }): Promise<string[]> {
@@ -602,15 +615,15 @@ async function readActivityDays(conn: Conn, z: { previousZ: PreviousZ | null; se
                 (SELECT COUNT(*) FROM z_reading_entries e
                   WHERE e.ref_client_uuid = s.client_uuid AND e.role IN ('VOIDED_SALE', 'LATE_VOID', 'OPENING_VOIDED')) AS void_reported
            FROM sales s
-          WHERE s.device_id = ? AND s.sync_status <> 'REJECTED'
+          WHERE s.device_id = ? AND s.sync_status <> 'REJECTED' AND ${NOT_SLIP_SQL}
        ) WHERE reported_as IS NULL OR (voided_at IS NOT NULL AND void_reported = 0)`,
       [enrollment.device_id],
     ),
   );
   const refundRows = rows(
     await conn.execute(
-      `SELECT r.refunded_at FROM local_refunds r
-        WHERE (r.device_id IS NULL OR r.device_id = ?)
+      `SELECT r.refunded_at FROM local_refunds r LEFT JOIN sales s ON s.client_uuid = r.sale_client_uuid
+        WHERE (r.device_id IS NULL OR r.device_id = ?) AND ${NOT_SLIP_SQL}
           AND NOT EXISTS (SELECT 1 FROM z_reading_entries e WHERE e.ref_client_uuid = r.client_uuid)`,
       [enrollment.device_id],
     ),
@@ -678,7 +691,7 @@ async function readReadingInput(conn: Conn, day: string, now: Date): Promise<{ i
                 (SELECT COUNT(*) FROM z_reading_entries e
                   WHERE e.ref_client_uuid = s.client_uuid AND e.role IN ('VOIDED_SALE', 'LATE_VOID', 'OPENING_VOIDED')) AS void_reported
            FROM sales s
-          WHERE s.device_id = ? AND s.sync_status <> 'REJECTED'
+          WHERE s.device_id = ? AND s.sync_status <> 'REJECTED' AND ${NOT_SLIP_SQL}
        ) WHERE reported_as IS NULL OR (voided_at IS NOT NULL AND void_reported = 0)`,
       [enrollment.device_id],
     ),
@@ -687,7 +700,7 @@ async function readReadingInput(conn: Conn, day: string, now: Date): Promise<{ i
     await conn.execute(
       `SELECT r.client_uuid, r.return_number, r.refunded_at, s.payload_json, s.receipt_json
          FROM local_refunds r LEFT JOIN sales s ON s.client_uuid = r.sale_client_uuid
-        WHERE (r.device_id IS NULL OR r.device_id = ?)
+        WHERE (r.device_id IS NULL OR r.device_id = ?) AND ${NOT_SLIP_SQL}
           AND NOT EXISTS (SELECT 1 FROM z_reading_entries e WHERE e.ref_client_uuid = r.client_uuid)`,
       [enrollment.device_id],
     ),
@@ -715,8 +728,9 @@ async function readReadingInput(conn: Conn, day: string, now: Date): Promise<{ i
   // Documents of an earlier enrollment (other device_id) — never on a reading; they block a FIRST Z (zReadingProblem).
   const other = rows(
     await conn.execute(
-      `SELECT (SELECT COUNT(*) FROM sales WHERE device_id <> ?)
-            + (SELECT COUNT(*) FROM local_refunds WHERE device_id IS NOT NULL AND device_id <> ?) AS n`,
+      `SELECT (SELECT COUNT(*) FROM sales s WHERE s.device_id <> ? AND ${NOT_SLIP_SQL})
+            + (SELECT COUNT(*) FROM local_refunds r LEFT JOIN sales s ON s.client_uuid = r.sale_client_uuid
+                WHERE r.device_id IS NOT NULL AND r.device_id <> ? AND ${NOT_SLIP_SQL}) AS n`,
       [enrollment.device_id, enrollment.device_id],
     ),
   )[0];
@@ -974,7 +988,16 @@ export interface LocalStoreExtras {
     invoiceNumber: string | null;
     refundedAt: string;
     returnSeq?: number | null;
+    /** An order slip's return (src/sale/orderSlip.ts): its printed return-slip ref. Set → that is the return number,
+     * and nothing is journaled (a slip is not a BIR document). */
+    slipRef?: string | null;
   }): Promise<void>;
+  /** Order slips: the tablet's own slip-RETURN counter (never the BIR return counter). Peek before the call, commit
+   * only once the server recorded it (same as peekReturnSeq / commitReturnSeq). */
+  peekSlipReturnSeq(): Promise<number>;
+  commitSlipReturnSeq(used: number): Promise<void>;
+  /** Order slips: the next slip counter value (Settings line). */
+  peekSlipSeq(): Promise<number>;
 }
 
 /** `bootstrap_version` from a bootstrap response, read defensively (older servers don't send it). */
@@ -1252,8 +1275,13 @@ export const localStore: LocalStore & LocalStoreExtras = {
         drawer: await readOpenDrawer(conn),
         license: (await judgeLicense(conn)).evaluation.code,
         zClosedThrough: (await readZState(conn)).zClosedThrough,
+        // Invoice mode (src/sale/orderSlip.ts): the cached bootstrap's, at the moment of sale.
+        mode: invoiceModeOf(await readBootstrap(conn)),
+        nextSlip: Number((await readMeta(conn, META_ORDER_SLIP_NEXT)) ?? '1'),
       }));
       if (!pre.enrollment || !pre.counters || !pre.terminal) throw new Error('This device is not enrolled.');
+      const slipMode = pre.mode === 'ORDER_SLIP';
+      if (slipMode && (!Number.isInteger(pre.nextSlip) || pre.nextSlip < 1)) throw new Error('The order slip counter is unreadable.');
       const blocked =
         blockReason({
           revoked: pre.revoked,
@@ -1269,9 +1297,13 @@ export const localStore: LocalStore & LocalStoreExtras = {
       if (blocked) throw new Error(blocked);
 
       // 2. Build + sign outside the SQL transaction (the seq can't be taken by anyone else: counterLock).
-      const seq = pre.counters.next_invoice_number;
-      const payload = build(seq);
-      if (payload.invoice_seq !== seq) throw new Error(`Sale payload has invoice_seq ${payload.invoice_seq}, expected ${seq}`);
+      // ORDER_SLIP: the tablet's OWN slip counter — the BIR invoice counter never moves for a slip.
+      const seq = slipMode ? pre.nextSlip : pre.counters.next_invoice_number;
+      const ref = slipMode ? slipRef(pre.terminal.code, seq) : null;
+      const built = build(seq);
+      if (built.invoice_seq !== seq) throw new Error(`Sale payload has invoice_seq ${built.invoice_seq}, expected ${seq}`);
+      // What is printed, inside the signed payload (contract SalePayload.document_type / slip_ref).
+      const payload: SalePayloadWithMode = { ...built, ...documentFields(pre.mode, ref) };
       const payloadJson = canonicalJson(payload);
       const signature = await jose.signOpPayload(payload);
       const clientUuid = Crypto.randomUUID();
@@ -1281,20 +1313,29 @@ export const localStore: LocalStore & LocalStoreExtras = {
       // A Z-reading closed the sale's business day (the stamped sold_at, not the wall clock): refused.
       const closed = zClosedReason(pre.zClosedThrough, businessDate(soldAt));
       if (closed) throw new Error(closed);
-      const invoiceNumber = formatInvoiceNumber(pre.terminal.invoice_prefix, 'SALE', seq);
+      // A slip's local number is its printed ref (the server's OS-<branch>-… number arrives with the sync result).
+      const invoiceNumber = ref ?? formatInvoiceNumber(pre.terminal.invoice_prefix, 'SALE', seq);
       const deviceId = pre.enrollment.device_id;
 
       // 3. ONE transaction: counter + sale + outbox op.
       await withDb((conn) =>
         conn.transaction(async (tx) => {
-          const cur = rows(await tx.execute('SELECT next_invoice_number FROM counters WHERE id = 1'))[0];
-          if (!cur || num(cur.next_invoice_number) !== seq) throw new Error('The invoice counter changed during the sale — try again.');
-          await tx.execute('UPDATE counters SET next_invoice_number = ?, updated_at = ? WHERE id = 1', [seq + 1, createdAt]);
+          if (slipMode) {
+            const cur = rows(await tx.execute('SELECT value FROM meta WHERE key = ?', [META_ORDER_SLIP_NEXT]))[0];
+            if (Number(cur ? str(cur.value) : '1') !== seq) throw new Error('The order slip counter changed during the sale — try again.');
+            await tx.execute('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)', [META_ORDER_SLIP_NEXT, String(seq + 1)]);
+          } else {
+            const cur = rows(await tx.execute('SELECT next_invoice_number FROM counters WHERE id = 1'))[0];
+            if (!cur || num(cur.next_invoice_number) !== seq) throw new Error('The invoice counter changed during the sale — try again.');
+            await tx.execute('UPDATE counters SET next_invoice_number = ?, updated_at = ? WHERE id = 1', [seq + 1, createdAt]);
+          }
           await tx.execute(
             `INSERT INTO sales (client_uuid, device_id, invoice_seq, invoice_number, business_date, sold_at, payload_json,
                                 sync_status, created_at)
              VALUES (?, ?, ?, ?, ?, ?, ?, 'PENDING', ?)`,
-            [clientUuid, deviceId, seq, invoiceNumber, businessDate(soldAt), payload.sold_at, payloadJson, createdAt],
+            // sales.invoice_seq is local only (UNIQUE per device): a slip stores −seq so its own series never collides
+            // with the BIR invoice numbers (the payload keeps the real slip counter value).
+            [clientUuid, deviceId, slipMode ? -seq : seq, invoiceNumber, businessDate(soldAt), payload.sold_at, payloadJson, createdAt],
           );
           await tx.execute(
             `INSERT INTO outbox (client_uuid, type, created_at, payload_json, signature, device_id, status)
@@ -1302,14 +1343,17 @@ export const localStore: LocalStore & LocalStoreExtras = {
             [clientUuid, createdAt, payloadJson, signature, deviceId],
           );
           // The device journal, same transaction (before the receipt prints). The printed text is the receipt the
-          // payload + its snapshot reproduce (src/sale/receipt.ts) — not stored here (v1).
-          await appendJournal(tx, {
-            kind: 'SALE',
-            createdAt,
-            refClientUuid: clientUuid,
-            body: { client_uuid: clientUuid, invoice_number: invoiceNumber, payload: JSON.parse(payloadJson) as unknown, signature },
-            printedText: null,
-          });
+          // payload + its snapshot reproduce (src/sale/receipt.ts) — not stored here (v1). An order slip is not a BIR
+          // document: never journaled (contract "Invoice mode": no eJournal lines).
+          if (!slipMode) {
+            await appendJournal(tx, {
+              kind: 'SALE',
+              createdAt,
+              refClientUuid: clientUuid,
+              body: { client_uuid: clientUuid, invoice_number: invoiceNumber, payload: JSON.parse(payloadJson) as unknown, signature },
+              printedText: null,
+            });
+          }
         }),
       );
       emitLocalStoreEvent('enqueued');
@@ -1333,10 +1377,12 @@ export const localStore: LocalStore & LocalStoreExtras = {
     const pre = await withDb(async (conn) => ({
       enrollment: await readEnrollment(conn),
       revoked: (await readMeta(conn, META_REVOKED)) === '1',
-      sale: rows(await conn.execute('SELECT voided_at, sync_status FROM sales WHERE client_uuid = ?', [saleUuid]))[0],
+      sale: rows(await conn.execute('SELECT voided_at, sync_status, payload_json FROM sales WHERE client_uuid = ?', [saleUuid]))[0],
     }));
     if (!pre.enrollment) throw new Error('This device is not enrolled.');
     if (pre.revoked) throw new Error('This device has been revoked.');
+    // A slip's void is not a BIR document either (its sale's own kind, not the terminal's mode now): not journaled.
+    const slipSale = !!pre.sale && isOrderSlipPayload(json<SalePayload>(pre.sale.payload_json));
     // Automatic date & time off does NOT block a void (user decision 2026-10-22: only selling is ever blocked): its
     // clock report says auto_time false and the server counts the void's stock time as untrusted (upload time).
     if (!pre.sale) throw new Error('Sale not found on this device');
@@ -1360,13 +1406,15 @@ export const localStore: LocalStore & LocalStoreExtras = {
            VALUES (?, 'VOID', ?, ?, ?, ?, 'PENDING')`,
           [clientUuid, createdAt, payloadJson, signature, pre.enrollment!.device_id],
         );
-        await appendJournal(tx, {
-          kind: 'VOID',
-          createdAt,
-          refClientUuid: clientUuid,
-          body: { client_uuid: clientUuid, sale_client_uuid: saleUuid, payload: JSON.parse(payloadJson) as unknown, signature },
-          printedText: null,
-        });
+        if (!slipSale) {
+          await appendJournal(tx, {
+            kind: 'VOID',
+            createdAt,
+            refClientUuid: clientUuid,
+            body: { client_uuid: clientUuid, sale_client_uuid: saleUuid, payload: JSON.parse(payloadJson) as unknown, signature },
+            printedText: null,
+          });
+        }
       }),
     );
     emitLocalStoreEvent('enqueued');
@@ -1385,6 +1433,25 @@ export const localStore: LocalStore & LocalStoreExtras = {
           new Date().toISOString(),
         ]),
       ),
+    );
+  },
+
+  async peekSlipReturnSeq() {
+    return withDb(async (conn) => Number((await readMeta(conn, META_ORDER_SLIP_RETURN_NEXT)) ?? '1'));
+  },
+
+  async peekSlipSeq() {
+    return withDb(async (conn) => Number((await readMeta(conn, META_ORDER_SLIP_NEXT)) ?? '1'));
+  },
+
+  async commitSlipReturnSeq(used) {
+    if (!Number.isInteger(used) || used < 1) throw new Error('Invalid return slip number');
+    await counterLock.run(() =>
+      withDb(async (conn) => {
+        const cur = Number((await readMeta(conn, META_ORDER_SLIP_RETURN_NEXT)) ?? '1');
+        // Never decreased (MAX), like the BIR return counter.
+        await conn.execute('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)', [META_ORDER_SLIP_RETURN_NEXT, String(Math.max(cur, used + 1))]);
+      }),
     );
   },
 
@@ -1726,8 +1793,10 @@ export const localStore: LocalStore & LocalStoreExtras = {
       }
       const enrollment = await readEnrollment(conn);
       const terminal = await readTerminal(conn);
-      const returnNumber =
-        terminal && input.returnSeq != null && Number.isInteger(input.returnSeq) && input.returnSeq > 0
+      const slipReturn = !!input.slipRef;
+      const returnNumber = slipReturn
+        ? input.slipRef!
+        : terminal && input.returnSeq != null && Number.isInteger(input.returnSeq) && input.returnSeq > 0
           ? formatInvoiceNumber(terminal.invoice_prefix, 'RETURN', input.returnSeq)
           : null;
       const createdAt = new Date().toISOString();
@@ -1737,8 +1806,9 @@ export const localStore: LocalStore & LocalStoreExtras = {
            VALUES (?, ?, ?, ?, ?, ?, ?)`,
           [input.clientUuid, saleUuid, input.invoiceNumber, input.refundedAt, createdAt, returnNumber, enrollment?.device_id ?? null],
         );
-        // Refunds are online (the server recorded it first); journaled here once, when recorded locally.
-        if (ins.rowsAffected === 1) {
+        // Refunds are online (the server recorded it first); journaled here once, when recorded locally. A return slip
+        // is not a BIR document: never journaled.
+        if (ins.rowsAffected === 1 && !slipReturn) {
           await appendJournal(tx, {
             kind: 'REFUND',
             createdAt,
@@ -2031,6 +2101,11 @@ export const localStore: LocalStore & LocalStoreExtras = {
     return counterLock.run(async () => {
       const made: RecordedReading[] = [];
       const stamp = await stampClock();
+      // An ORDER_SLIP terminal has no BIR readings at all (no automatic Z — server excludes slips too).
+      if (await withDb(async (conn) => invoiceModeOf(await readBootstrap(conn)) === 'ORDER_SLIP')) {
+        autoZPostponed = null;
+        return { today: businessDate(stamp.at), made, postponed: null };
+      }
       const clockProblem = autoZClockProblem({ autoTimeKnown: stamp.clock !== undefined, autoTimeOn: stamp.clock?.auto_time === true, anchored: stamp.anchored });
       const today = businessDate(stamp.at);
       if (clockProblem) {
@@ -2088,6 +2163,7 @@ export const localStore: LocalStore & LocalStoreExtras = {
     // counterLock — can land between computing the reading and storing it. A Z made here is MANUAL (Print Z): it needs
     // the signed-in cashier AND the approving manager / owner (src/bir/zApproval.ts) — the automatic Z is runAutoZ.
     return counterLock.run(async () => {
+      if (await withDb(async (conn) => invoiceModeOf(await readBootstrap(conn)) === 'ORDER_SLIP')) throw new Error(ORDER_SLIP_NO_READINGS);
       if (kind === 'Z' && opts.userId === null) throw new Error('A cashier must be signed in to print the Z-reading.');
       if (kind === 'Z' && (opts.approvedByUserId ?? null) === null) throw new Error('A manager or owner must approve the Z-reading with their PIN.');
       const stamp = await stampClock();

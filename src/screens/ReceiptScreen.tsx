@@ -17,6 +17,7 @@ import { useCashier } from '../auth/cashierSession';
 import { formatPeso } from '../sale/money';
 import { rxIssueTitle } from '../sale/prescription';
 import type { SaleStackParamList } from '../sale/navigation';
+import { receiptNumberOf } from '../sale/orderSlip';
 import { buildReceipt, loadReceiptSnapshot, receiptTextLines, rememberBuyer, needsBuyerLookup } from '../sale/receipt';
 import { api } from '../api/client';
 import { receiptLogoUri } from '../sale/receiptAssets';
@@ -104,7 +105,7 @@ export function ReceiptScreen({ navigation, route }: ReceiptScreenProps) {
   useEffect(() => {
     if (!receipt || !sale || reprint || sale.voided || thanked.current) return;
     thanked.current = true;
-    customerDisplay.showThankYou({ total: receipt.amount_due, change: receipt.change, invoiceNumber: receipt.invoice_number ?? '' });
+    customerDisplay.showThankYou({ total: receipt.amount_due, change: receipt.change, invoiceNumber: receiptNumberOf(receipt) });
   }, [receipt, sale, reprint]);
 
   // Print once automatically on a fresh sale when a printer is there.
@@ -185,7 +186,7 @@ export function ReceiptScreen({ navigation, route }: ReceiptScreenProps) {
 
         <View style={styles.side}>
           <Text style={styles.done}>{sale.voided ? 'Sale voided' : 'Sale complete'}</Text>
-          <Text style={styles.invoice}>{receipt.invoice_number}</Text>
+          <Text style={styles.invoice}>{receiptNumberOf(receipt)}</Text>
           {receipt.change !== null ? (
             <View style={styles.change}>
               <Text style={styles.changeLabel}>Change</Text>

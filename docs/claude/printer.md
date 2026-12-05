@@ -75,3 +75,6 @@ Core rules: ../../CLAUDE.md (read first). Paths are relative to the repo root (g
 5. LAN: Network → IP + 9100 → Save → Test print; a wrong IP shows "Could not reach the printer…" within ~5 s.
 6. 80 mm printer: paper 80 mm → 48-character receipt; try the characters-per-line override (e.g. 42) on a printer whose
    ruler wraps.
+7. Order slips (`docs/claude/order-slips.md`): on an ORDER_SLIP terminal the printed slip has ORDER SLIP + "NOT AN
+   OFFICIAL INVOICE" (letter-spaced on 80 mm, plain on 58 mm) at the top and the bottom, and no MIN / SN / PTU / provider
+   / VAT block.

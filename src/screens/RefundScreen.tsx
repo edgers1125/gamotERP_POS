@@ -10,7 +10,7 @@ import * as SecureStore from 'expo-secure-store';
 import { useEffect, useState } from 'react';
 import { Alert, Text, View } from 'react-native';
 
-import type { PosApprover, PosRefundRequest, PosRefundResponse } from '@pos-api/contract';
+import type { PosApprover, PosRefundResponse } from '@pos-api/contract';
 import { formatInvoiceNumber } from '@shared/invoice-number';
 
 import type { RootStackParamList } from '../../App';
@@ -21,6 +21,16 @@ import { loadApprovers } from '../components/shell/approvers';
 import { errorMessage } from '../components/shell/format';
 import { ApiError } from '../contracts';
 import { localStore } from '../db/localStore';
+import {
+  BIR_RETURN_ON_SLIP_TERMINAL,
+  invoiceModeOf,
+  isOrderSlipPayload,
+  orderSlipInfoOf,
+  orderSlipNumberOf,
+  slipRef,
+  type PosInvoiceMode,
+  type PosRefundRequestWithSlip,
+} from '../sale/orderSlip';
 import { useSyncStatus } from '../sync/syncEngine';
 import { Banner, Button, Card, Screen, TextField } from '../ui/components';
 import { makeStyles } from '../ui/brandTheme';
@@ -33,9 +43,12 @@ type Props = NativeStackScreenProps<RootStackParamList, 'Refund'>;
 interface Attempt {
   clientUuid: string;
   returnSeq: number;
-  sale: PosRefundRequest['sale'];
+  sale: PosRefundRequestWithSlip['sale'];
   label: string; // invoice number (or reference) shown to the cashier
   saleClientUuid: string | null; // the sale's client_uuid when it was rung up on this device
+  // Order slips (src/sale/orderSlip.ts): the return slip's printed ref — set = a slip's return, numbered by the tablet's
+  // slip-return counter (returnSeq), never the BIR return counter. Absent on attempts saved by an older app = BIR.
+  slipRef?: string | null;
 }
 
 const PENDING_KEY = 'pos.refund.inflight';
@@ -62,9 +75,14 @@ export function RefundScreen({ route, navigation }: Props) {
   const [value, setValue] = useState<ApprovalValue>(emptyApproval);
   const [prefix, setPrefix] = useState<string | null>(null);
   const [nextSeq, setNextSeq] = useState<number | null>(null);
+  // Invoice mode: this terminal's, and whether the sale opened from Sales today was an order slip (its own payload).
+  const [mode, setMode] = useState<PosInvoiceMode>('BIR_INVOICE');
+  const [slipPrefix, setSlipPrefix] = useState<string | null>(null);
+  const [terminalCode, setTerminalCode] = useState<string | null>(null);
+  const [rowSale, setRowSale] = useState<{ slip: boolean; batchId: number | null } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const [result, setResult] = useState<{ res: PosRefundResponse; seq: number } | null>(null);
+  const [result, setResult] = useState<{ res: PosRefundResponse; seq: number; slipRef: string | null } | null>(null);
   // An attempt that got no answer (this session or an earlier one) — it must be retried before anything else.
   const [pending, setPending] = useState<Attempt | null>(null);
 
@@ -79,10 +97,25 @@ export function RefundScreen({ route, navigation }: Props) {
       .peekReturnSeq()
       .then((n) => alive && setNextSeq(n))
       .catch(() => undefined);
+    localStore
+      .getBootstrap()
+      .then((b) => {
+        if (!alive) return;
+        setMode(invoiceModeOf(b));
+        setSlipPrefix(orderSlipInfoOf(b)?.series_prefix || null);
+        setTerminalCode(b?.terminal.code ?? null);
+      })
+      .catch(() => undefined);
+    if (fromRow.saleClientUuid) {
+      localStore
+        .getSale(fromRow.saleClientUuid)
+        .then((s) => alive && s && setRowSale({ slip: isOrderSlipPayload(s.payload), batchId: s.sync_result?.batch_id ?? null }))
+        .catch(() => undefined);
+    }
     return () => {
       alive = false;
     };
-  }, []);
+  }, [fromRow.saleClientUuid]);
 
   useEffect(() => {
     let alive = true;
@@ -100,18 +133,32 @@ export function RefundScreen({ route, navigation }: Props) {
     if (!pending && !typed) return setError('Enter the invoice number of the sale to refund.');
     const problem = approvalProblem(value);
     if (problem) return setError(problem);
+    // Invoice mode: a return is always what its sale was (src/sale/orderSlip.ts).
+    const fromThisRow = fromRow.batchId !== undefined && typed === (fromRow.invoiceNumber ?? '').trim();
+    const slipSale = fromThisRow && rowSale?.slip === true;
+    if (!pending) {
+      if (!slipSale && rowSale?.slip === true) return setError('This order slip has not reached the server yet — refund it once it has synced.');
+      if (!slipSale && slipPrefix && typed.toUpperCase().startsWith(slipPrefix.toUpperCase())) {
+        return setError('This is an order slip — open it from Sales today to refund it.');
+      }
+      if (!slipSale && mode === 'ORDER_SLIP') return setError(BIR_RETURN_ON_SLIP_TERMINAL);
+      if (slipSale && !terminalCode) return setError('The terminal details are not loaded yet — try again.');
+    }
 
     setBusy(true);
     try {
       let a = pending;
       if (!a) {
-        const useBatch = fromRow.batchId !== undefined && typed === (fromRow.invoiceNumber ?? '').trim();
+        const useBatch = fromThisRow;
+        const returnSeq = slipSale ? await localStore.peekSlipReturnSeq() : await localStore.peekReturnSeq();
         a = {
           clientUuid: Crypto.randomUUID(),
-          returnSeq: await localStore.peekReturnSeq(),
+          returnSeq,
+          // An order slip has no invoice number — always named by batch_id.
           sale: useBatch ? { batch_id: fromRow.batchId! } : { invoice_number: typed },
           label: typed,
           saleClientUuid: useBatch ? (fromRow.saleClientUuid ?? null) : null,
+          slipRef: slipSale ? slipRef(terminalCode!, returnSeq, true) : null,
         };
         await writePending(a);
       }
@@ -121,6 +168,7 @@ export function RefundScreen({ route, navigation }: Props) {
           client_uuid: a.clientUuid,
           sale: a.sale,
           return_seq: a.returnSeq,
+          ...(a.slipRef ? { slip_ref: a.slipRef } : {}),
           reason: value.reason.trim(),
           approval: { approved_by_user_id: value.approverId!, approval_code: value.code },
         });
@@ -138,7 +186,8 @@ export function RefundScreen({ route, navigation }: Props) {
       }
       if (res.status !== 'REJECTED') {
         // Commit BEFORE forgetting the attempt: a crash in between only means one more (DUPLICATE) retry.
-        await localStore.commitReturnSeq(a.returnSeq);
+        if (a.slipRef) await localStore.commitSlipReturnSeq(a.returnSeq);
+        else await localStore.commitReturnSeq(a.returnSeq);
         if (a.saleClientUuid) await localStore.markRefunded(a.saleClientUuid).catch(() => undefined);
         // The cash paid back comes out of the open drawer's expected cash (idempotent by client_uuid).
         await localStore
@@ -148,6 +197,7 @@ export function RefundScreen({ route, navigation }: Props) {
             invoiceNumber: 'invoice_number' in a.sale ? a.sale.invoice_number : a.label || null,
             refundedAt: new Date().toISOString(),
             returnSeq: a.returnSeq,
+            slipRef: a.slipRef ?? null,
           })
           .catch(() => undefined);
       }
@@ -157,7 +207,7 @@ export function RefundScreen({ route, navigation }: Props) {
         setError(res.error ?? 'The refund was refused.');
         return;
       }
-      setResult({ res, seq: a.returnSeq });
+      setResult({ res, seq: a.returnSeq, slipRef: a.slipRef ?? null });
     } catch (e) {
       setError(errorMessage(e));
     } finally {
@@ -185,11 +235,16 @@ export function RefundScreen({ route, navigation }: Props) {
   };
 
   if (result) {
-    const { res, seq } = result;
+    const { res, seq, slipRef: returnSlipRef } = result;
     return (
       <Screen title="Refund recorded" contentStyle={styles.content}>
         <Card>
-          <Text style={styles.big}>{res.invoice_number ?? (prefix ? formatInvoiceNumber(prefix, 'RETURN', seq) : '—')}</Text>
+          <Text style={styles.big}>
+            {returnSlipRef
+              ? (orderSlipNumberOf(res) ?? returnSlipRef)
+              : (res.invoice_number ?? (prefix ? formatInvoiceNumber(prefix, 'RETURN', seq) : '—'))}
+          </Text>
+          {returnSlipRef ? <Text style={styles.meta}>Return order slip — not an official invoice</Text> : null}
           {res.reference ? <Text style={styles.meta}>Reference {res.reference}</Text> : null}
           {res.status === 'DUPLICATE' ? <Text style={styles.meta}>This refund had already been recorded.</Text> : null}
           {res.exceptions.map((x, i) => (

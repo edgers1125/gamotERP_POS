@@ -29,6 +29,7 @@ import { serverClock } from '../device/serverClock';
 import { formatPeso } from '../sale/money';
 import { rxIssueTitle } from '../sale/prescription';
 import { syncEngine, useSyncStatus } from '../sync/syncEngine';
+import { documentNumberOf } from '../sale/orderSlip';
 import { Banner, Button, Screen } from '../ui/components';
 import { makeStyles, useThemeColors } from '../ui/brandTheme';
 import { fontFamily, radius, shadow, spacing } from '../ui/theme';
@@ -239,7 +240,7 @@ export function SyncStatusScreen(_props: Props) {
             {flagged.map((s) => (
               <View key={s.client_uuid} style={styles.item}>
                 <Text style={styles.itemTitle}>
-                  {s.sync_result?.invoice_number ?? s.invoice_number} · {formatPeso(s.payload.totals.grand_total)} ·{' '}
+                  {s.sync_result?.invoice_number ?? documentNumberOf(s)} · {formatPeso(s.payload.totals.grand_total)} ·{' '}
                   {formatDateTime(s.payload.sold_at)}
                   {s.sync_result?.reference ? ` · ${s.sync_result.reference}` : ''}
                 </Text>

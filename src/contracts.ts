@@ -58,6 +58,7 @@ import type {
   PosZReadingPayload,
 } from './bir/readingContract';
 import type { ResendDeviceFacts, ResendPlan, ResendSummary } from './bir/resend';
+import type { PosRefundRequestWithSlip, PosSlipBirInvoiceResponse } from './sale/orderSlip';
 import type { LateEntry, PreviousZ, ReadingBodyDraft, ZBodyDraft } from './bir/readings';
 import type { LicenseCode } from './license/lease';
 
@@ -147,7 +148,11 @@ export interface PosApi {
   /** POST /pos/readings (device auth, no cashier) — X / Z / REPRINT ops, ≤ 50, oldest first. A separate endpoint from
    * /pos/sync: an older server answers 404 and the sale outbox is never affected (docs/claude/bir-readings.md). */
   readings(ops: PosReadingOp[]): Promise<PosReadingsResponse>;
-  refund(input: PosRefundRequest): Promise<PosRefundResponse>;
+  /** Order slips: the request may name the sale by batch_id and carry the return slip's ref (src/sale/orderSlip.ts). */
+  refund(input: PosRefundRequestWithSlip): Promise<PosRefundResponse>;
+  /** Order slips: PUT /pos/sales/:batch_id/bir-invoice-number — records / clears the BIR invoice no. issued for a slip
+   * (online, cashier session). */
+  setSlipBirInvoiceNumber(batchId: number, birInvoiceNumber: string | null): Promise<PosSlipBirInvoiceResponse>;
   heartbeat(input: HeartbeatRequest): Promise<HeartbeatResponse>;
   // Customer display (device auth only, no cashier): config + base64 images. Logo/ad 404 = none.
   display(): Promise<PosDisplayConfig>;
